@@ -195,6 +195,50 @@ public class GeneralRoutes {
         "System\\.(?:loadLibrary|load)\\(\\s*\"([^\"]*)\"\\s*\\)");
 
     /**
+     * Immutable readiness snapshot for a single {@code /native-surface} request. Captured once
+     * before deciding whether to acquire {@link JadxSearchLock} and passed through to
+     * {@link #collectLoadedLibraries(Iterable, NativeSurfaceReadiness)} so a concurrent reload
+     * reset cannot send the lock-free path into unlocked {@code cls.getCode()} calls.
+     */
+    record NativeSurfaceReadiness(
+            boolean warmupReady,
+            CodeStore codeStore,
+            boolean codeStoreReady,
+            boolean shardReady,
+            boolean allowLiveDecompile) {
+
+        static NativeSurfaceReadiness capture() {
+            Object phaseObj = WarmupManager.getStatus().get("phase");
+            String phase = phaseObj != null ? phaseObj.toString() : "";
+            CodeStore cs = WarmupManager.codeStore();
+            boolean codeStoreReady = cs != null && cs.isComplete();
+            boolean shardReady = ContentShardIndex.isBuilt();
+            boolean warmupReady = "DONE".equals(phase)
+                    || "FAST_RESTORE".equals(phase)
+                    || codeStoreReady
+                    || shardReady;
+            // Lock-free path requires a complete CodeStore so cls.getCode() is never called
+            // without JadxSearchLock.
+            boolean allowLiveDecompile = warmupReady && !codeStoreReady;
+            return new NativeSurfaceReadiness(
+                    warmupReady, cs, codeStoreReady, shardReady, allowLiveDecompile);
+        }
+
+        static NativeSurfaceReadiness forWarmupReady(boolean warmupReady) {
+            CodeStore cs = WarmupManager.codeStore();
+            boolean codeStoreReady = cs != null && cs.isComplete();
+            boolean shardReady = ContentShardIndex.isBuilt();
+            boolean allowLiveDecompile = warmupReady && !codeStoreReady;
+            return new NativeSurfaceReadiness(
+                    warmupReady, cs, codeStoreReady, shardReady, allowLiveDecompile);
+        }
+
+        boolean needsSearchLock() {
+            return allowLiveDecompile;
+        }
+    }
+
+    /**
      * GET /native-surface
      *
      * <p>Aggregates a clean, self-contained worklist for handing native-code reverse engineering
@@ -209,21 +253,13 @@ public class GeneralRoutes {
                 return;
             }
 
-            Object phaseObj = WarmupManager.getStatus().get("phase");
-            String phase = phaseObj != null ? phaseObj.toString() : "";
-            CodeStore cs = WarmupManager.codeStore();
-            boolean codeStoreReady = cs != null && cs.isComplete();
-            boolean shardReady = ContentShardIndex.isBuilt();
-            boolean warmupReady = "DONE".equals(phase)
-                    || "FAST_RESTORE".equals(phase)
-                    || codeStoreReady
-                    || shardReady;
+            NativeSurfaceReadiness readiness = NativeSurfaceReadiness.capture();
 
             // Lock-free fast path: native method enumeration is pure metadata, and when
-            // CodeStore or ContentShardIndex is ready (including during FAST_RESTORE),
-            // collectLoadedLibraries reads disk/mmap/in-memory cache without touching
-            // cls.getCode() or holding JadxSearchLock.
-            boolean needsSearchLock = warmupReady && !codeStoreReady && !shardReady;
+            // CodeStore is complete (including during FAST_RESTORE), collectLoadedLibraries
+            // reads disk/mmap/in-memory cache without touching cls.getCode() or holding
+            // JadxSearchLock.
+            boolean needsSearchLock = readiness.needsSearchLock();
             if (needsSearchLock && !JadxSearchLock.tryAcquire(5)) {
                 ctx.status(503).json(Map.of(
                     "error", "Decompilation operation in progress",
@@ -234,7 +270,7 @@ public class GeneralRoutes {
             Map<String, Object> response;
             try {
                 List<JavaClass> allClasses = wrapper.getClassesWithInners();
-                response = buildNativeSurface(allClasses, warmupReady);
+                response = buildNativeSurface(allClasses, readiness);
             } finally {
                 if (needsSearchLock) {
                     JadxSearchLock.release();
@@ -258,11 +294,15 @@ public class GeneralRoutes {
      * never an unbounded cold {@code getCode()} scan over the whole APK.</p>
      */
     public Map<String, Object> buildNativeSurface(List<JavaClass> allClasses, boolean warmupReady) {
+        return buildNativeSurface(allClasses, NativeSurfaceReadiness.forWarmupReady(warmupReady));
+    }
+
+    Map<String, Object> buildNativeSurface(List<JavaClass> allClasses, NativeSurfaceReadiness readiness) {
         List<Map<String, Object>> nativeMethods = collectNativeMethods(allClasses);
         List<Map<String, Object>> loadedLibraries;
         String librariesStatus;
-        if (warmupReady) {
-            loadedLibraries = collectLoadedLibraries(allClasses);
+        if (readiness.warmupReady()) {
+            loadedLibraries = collectLoadedLibraries(allClasses, readiness);
             librariesStatus = "ready";
         } else {
             loadedLibraries = List.of();
@@ -275,7 +315,7 @@ public class GeneralRoutes {
         response.put("loaded_libraries", loadedLibraries);
         response.put("loaded_library_count", loadedLibraries.size());
         response.put("libraries_status", librariesStatus);
-        if (!warmupReady) {
+        if (!readiness.warmupReady()) {
             response.put("libraries_hint", "Warmup has not completed yet, so the loadLibrary/.so scan "
                 + "was skipped to avoid an unbounded cold decompile of every class. native_methods "
                 + "above is unaffected (metadata-only, always fast). Call warm_cache (or wait for "
@@ -364,19 +404,23 @@ public class GeneralRoutes {
      * across 200k+ classes.</p>
      */
     static List<Map<String, Object>> collectLoadedLibraries(Iterable<JavaClass> classes) {
+        return collectLoadedLibraries(classes, NativeSurfaceReadiness.forWarmupReady(true));
+    }
+
+    static List<Map<String, Object>> collectLoadedLibraries(
+            Iterable<JavaClass> classes, NativeSurfaceReadiness readiness) {
         List<Map<String, Object>> result = new ArrayList<>();
         LinkedHashSet<String> seen = new LinkedHashSet<>();
-        CodeStore cs = WarmupManager.codeStore();
-        boolean codeStoreReady = cs != null && cs.isComplete();
-        boolean shardReady = ContentShardIndex.isBuilt();
+        CodeStore cs = readiness.codeStore();
+        boolean allowLiveDecompile = readiness.allowLiveDecompile();
 
-        if (shardReady) {
+        if (readiness.shardReady()) {
             TermLookupResult lookup = ContentShardIndex.candidatesForTerm("System.load");
             // 1. Scan trigram-matched candidate classes from shards.
             lookup.candidates.forEach((org.roaringbitmap.IntConsumer) id -> {
                 JavaClass cls = CodeContentIndex.resolveClass(id);
                 if (cls == null) return;
-                String code = readCodeForLibraryScan(cls, cs, !codeStoreReady);
+                String code = readCodeForLibraryScan(cls, cs, allowLiveDecompile);
                 extractLoadedLibrariesFromCode(cls, code, seen, result);
             });
             // 2. Scan only classes not covered/excluded by shards (soundness guard, usually 0).
@@ -385,13 +429,13 @@ public class GeneralRoutes {
                 if (id >= 0 && (lookup.isCovered(id) || ContentShardIndex.isExcluded(id))) {
                     continue;
                 }
-                String code = readCodeForLibraryScan(cls, cs, !codeStoreReady);
+                String code = readCodeForLibraryScan(cls, cs, allowLiveDecompile);
                 extractLoadedLibrariesFromCode(cls, code, seen, result);
             }
             return result;
         }
 
-        if (codeStoreReady) {
+        if (readiness.codeStoreReady()) {
             // Lock-free scan from in-memory cache + disk-backed CodeStore (no cls.getCode()).
             for (JavaClass cls : classes) {
                 String code = readCodeForLibraryScan(cls, cs, false);
@@ -401,9 +445,11 @@ public class GeneralRoutes {
         }
 
         // Legacy / test fallback when neither ContentShardIndex nor CodeStore is populated.
-        for (JavaClass cls : classes) {
-            String code = readCodeForLibraryScan(cls, cs, true);
-            extractLoadedLibrariesFromCode(cls, code, seen, result);
+        if (allowLiveDecompile) {
+            for (JavaClass cls : classes) {
+                String code = readCodeForLibraryScan(cls, cs, true);
+                extractLoadedLibrariesFromCode(cls, code, seen, result);
+            }
         }
         return result;
     }

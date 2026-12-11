@@ -221,25 +221,25 @@ public class WarmupManager {
     }
 
     /**
-     * Invalidates the published APK identity at the start of a file reload/replace (req5).
+     * Invalidates the published APK identity and per-APK index state when switching APKs on reload.
      *
-     * <p>Closes the window where {@code apk_identity.input_hash} (via
-     * {@link com.zin.delamain.core.ApkIdentity}) would still report the OLD APK's hash after the new
-     * APK has been marked LOADED but before its warmup has recomputed and republished the identity.
-     * After this call {@link #getCurrentInputHash()} returns {@code null} (pending) — never a stale
-     * hash — and {@link #codeStore()} returns {@code null} so source reads fall through to the live
-     * path instead of serving the previous APK's decompiled source, until the next warmup sets both.</p>
+     * <p>Must run under the reload {@code writeLock} ONLY after the new APK has loaded successfully
+     * and before {@link HeadlessJadxWrapper.LoadState#LOADED} becomes visible to requests — never
+     * before acquiring {@code writeLock}, so a timed-out or rolled-back reload leaves the previous
+     * APK's {@code UsageGraphIndex}, {@code UsePlacesIndex}, {@code ContentShardIndex},
+     * {@code CodeStore}, and published identity intact.</p>
      *
-     * <p>Called from {@code FileManagementRoutes#handleLoadFile} the moment a reload is reserved,
-     * before the async reload thread runs. It is a single pair of volatile publishes and needs no
-     * lock: the old warmup — which the reload's pre-close quiesce hook cancels under the write lock —
-     * only ever writes the identity once at its own start (see {@code runWarmup}) and never rewrites
-     * it after cancellation, so it cannot race this reset back to a stale value.</p>
+     * <p>Clears {@code currentInputHash}, {@code codeStore}, {@link UsageGraphIndex},
+     * {@link UsePlacesIndex}, and {@link ContentShardIndex} so APK B never reads APK A's
+     * identity hash, decompiled source store, usage graph, use-places triples (which would index
+     * out-of-bounds against APK B's class ids), or trigram shard postings.</p>
      */
     public static void resetIdentityForReload() {
         currentInputHash = null;
         codeStore = null;
         UsageGraphIndex.clear();
+        UsePlacesIndex.clear();
+        ContentShardIndex.clear();
     }
 
     // -------------------------------------------------------------------------

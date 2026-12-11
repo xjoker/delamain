@@ -141,7 +141,13 @@ class HeadlessJadxWrapperReloadAvailabilityTest {
             "the failed reload must stay visible for /health and /decompile-status");
 
         // The reservation must be released too, otherwise the APK could never be replaced again.
+        // Reserving a new reload must immediately clear stale lastReloadError / loadError so
+        // /health polling during the new reload never sees the previous failure.
         assertTrue(wrapper.beginReload(), "a failed reload must not leave the reservation stuck");
+        assertNull(wrapper.getLastReloadError(),
+            "beginReload() must clear stale lastReloadError immediately upon reservation");
+        assertNull(wrapper.getLoadError(),
+            "beginReload() must clear stale loadError immediately upon reservation");
         assertFalse(wrapper.beginReload(), "concurrent reloads must still be mutually exclusive");
 
         wrapper.releaseAnalysisAccess();

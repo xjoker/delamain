@@ -153,13 +153,6 @@ public class FileManagementRoutes {
                 return;
             }
 
-            // req5: invalidate the published APK identity the moment the reload is reserved, before
-            // the async reload thread flips the load state to LOADED. Otherwise apk_identity would
-            // report the OLD APK's input_hash for the NEW APK during the window between LOADED and
-            // the follow-up warmup recomputing the hash. After this, getCurrentInputHash() returns
-            // null (pending) — never a stale hash — until the new warmup republishes it.
-            com.zin.delamain.index.WarmupManager.resetIdentityForReload();
-
             // Headless reload: dispatch asynchronously to avoid blocking the HTTP thread
             final String finalMode = mode;
             final Path finalCanonical = canonical;
@@ -174,8 +167,14 @@ public class FileManagementRoutes {
                         newFiles = Collections.singletonList(finalCanonical.toFile());
                     }
 
+                    // Invalidate caches and per-APK warmup indices ONLY inside the successful
+                    // reload switch under writeLock (before LOADED becomes visible), so a
+                    // timed-out or rolled-back reload keeps the currently loaded APK intact.
                     wrapper.reloadReserved(newFiles, wrapper.getOutputDir(), wrapper.getThreads(),
-                            ClassCacheManager::clearCacheIncludingDecompiled);
+                            () -> {
+                                ClassCacheManager.clearCacheIncludingDecompiled();
+                                com.zin.delamain.index.WarmupManager.resetIdentityForReload();
+                            });
                     logger.info("load_file: reload completed ({}) for {}", finalMode, finalCanonical);
                     triggerAutoWarmup();
                 } catch (Throwable t) {

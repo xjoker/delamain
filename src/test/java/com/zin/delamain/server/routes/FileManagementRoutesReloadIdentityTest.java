@@ -68,6 +68,7 @@ class FileManagementRoutesReloadIdentityTest {
     void replaceNeverReportsThePreviousApksIdentityHash(@TempDir Path tempDir, @TempDir Path indexDir)
             throws Exception {
         WarmupManager.setIndexDir(indexDir);
+        WarmupManager.resetIdentityForReload();
 
         Path root = tempDir.toRealPath();
         File apkA = new File("test-harness/real/UnCrackable-Level1.apk");
@@ -101,7 +102,9 @@ class FileManagementRoutesReloadIdentityTest {
         //    closing decompiler (this test has no DelamainServer quiesce hook to serialize them).
         post(client, "a.apk");
         long deadline = System.currentTimeMillis() + 120_000;
-        while (WarmupManager.getCurrentInputHash() == null && System.currentTimeMillis() < deadline) {
+        while ((wrapper.isReloadPending() || !wrapper.isLoaded()
+                || WarmupManager.getCurrentInputHash() == null)
+                && System.currentTimeMillis() < deadline) {
             Thread.sleep(100);
         }
         while ((isWarmupRunning() || WarmupManager.isShardBuildRunning()
@@ -113,12 +116,17 @@ class FileManagementRoutesReloadIdentityTest {
         assertNotNull(hashA, "A's warmup must have published an input hash");
         assertNotEquals(hashBExpected, hashA, "sanity: A's published hash must be A's, not B's");
 
-        // 2) Replace with B. The identity must be invalidated synchronously as part of dispatching
-        //    the reload, so the instant the 202 returns getCurrentInputHash() can never be A's hash.
+        // 2) Replace with B. The identity is invalidated under the reload writeLock before APK B
+        //    becomes LOADED, so once the reload completes getCurrentInputHash() can never be A's hash.
         HttpResponse<String> respB = post(client, "b.apk");
         assertTrue(respB.statusCode() == 202, "replace must dispatch: " + respB.statusCode() + " " + respB.body());
+        long reloadDeadline = System.currentTimeMillis() + 120_000;
+        while (wrapper.isReloadPending() && System.currentTimeMillis() < reloadDeadline) {
+            Thread.sleep(50);
+        }
+        assertTrue(wrapper.isLoaded(), "APK B must be LOADED after replace completes");
         assertNotEquals(hashA, WarmupManager.getCurrentInputHash(),
-                "after dispatching a replace to B, the identity must not still report A's hash");
+                "once APK B is loaded, the identity must not still report A's hash");
     }
 
     private HttpResponse<String> post(HttpClient client, String name) throws Exception {

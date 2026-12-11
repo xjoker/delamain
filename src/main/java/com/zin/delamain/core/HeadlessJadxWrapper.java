@@ -306,11 +306,12 @@ public class HeadlessJadxWrapper {
             }
             reloadPending = true;
             stateBeforeReload = loadState;
+            loadError = null;
+            lastReloadError = null;
             if (loadState != LoadState.LOADED) {
                 // Nothing is being served anyway (first load, or a previous failure): showing
                 // LOADING right away is the honest status and keeps /decompile-status meaningful.
                 loadState = LoadState.LOADING;
-                loadError = null;
             }
             return true;
         }

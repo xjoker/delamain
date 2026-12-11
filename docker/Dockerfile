@@ -23,7 +23,7 @@ WORKDIR /build
 ARG MAVEN_VERSION=3.9.9
 ARG MAVEN_DIST_URL=
 ARG MAVEN_MIRROR_URL=
-RUN set -eux; \
+RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends curl ca-certificates unzip; \
     MAVEN_URL="${MAVEN_DIST_URL:-https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz}"; \
@@ -53,7 +53,7 @@ RUN set -eux; \
 ARG JADX_VERSION=1.5.6
 ARG JADX_ZIP_SHA256=545ea2be9c242511bc145755cf4bda2485ade42966e096f8b4d3da2a230e8974
 ARG JADX_DOWNLOAD_URL=
-RUN set -eux; \
+RUN set -eu; \
     JADX_URL="${JADX_DOWNLOAD_URL:-https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip}"; \
     curl -fSL --retry 5 --retry-delay 3 --retry-all-errors \
          "${JADX_URL}" \
@@ -87,7 +87,7 @@ FROM python:3.11-slim-bookworm AS py-deps
 WORKDIR /build
 ARG PIP_MIRROR_URL=
 COPY gateway/requirements.lock ./
-RUN set -eux; \
+RUN set -eu; \
     if [ -n "${PIP_MIRROR_URL}" ]; then \
         pip3 install --no-cache-dir --require-hashes -i "${PIP_MIRROR_URL}" --target=/pydeps -r requirements.lock; \
     else \

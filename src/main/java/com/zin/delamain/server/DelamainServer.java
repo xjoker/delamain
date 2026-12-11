@@ -301,7 +301,8 @@ public class DelamainServer {
         new RefactoringRoutes(wrapper, renameStorage).register(app, authConfig);
 
         // Register cross-APK reload invalidation hooks under the reload write lock so APK B never
-        // observes stale Smali, resource caches, async xref tickets, or renames from APK A.
+        // observes stale Smali, resource caches, async xref tickets, warmup indices, or renames from APK A.
+        wrapper.addReloadInvalidationHook(com.zin.delamain.index.WarmupManager::resetIdentityForReload);
         wrapper.addReloadInvalidationHook(DecompileRoutes::clearSmaliCache);
         wrapper.addReloadInvalidationHook(resourceRoutes::clearCaches);
         wrapper.addReloadInvalidationHook(XrefsRoutes::clearTickets);

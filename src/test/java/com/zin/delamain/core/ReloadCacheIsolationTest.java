@@ -1,6 +1,11 @@
 package com.zin.delamain.core;
 
 import com.zin.delamain.index.UsageGraphIndex;
+import com.zin.delamain.index.UsePlacesIndex;
+import com.zin.delamain.index.WarmupManager;
+import com.zin.delamain.index.shard.ContentShardBuilder;
+import com.zin.delamain.index.shard.ContentShardIndex;
+import com.zin.delamain.index.shard.ShardCatalog;
 import com.zin.delamain.server.routes.DecompileRoutes;
 import com.zin.delamain.server.routes.ResourceRoutes;
 import com.zin.delamain.utils.PaginationUtils;
@@ -45,6 +50,8 @@ class ReloadCacheIsolationTest {
     void tearDown() {
         DecompileRoutes.clearSmaliCache();
         UsageGraphIndex.clear();
+        UsePlacesIndex.clear();
+        ContentShardIndex.clear();
     }
 
     @Test
@@ -163,6 +170,77 @@ class ReloadCacheIsolationTest {
         } finally {
             wrapperA.close();
             wrapperB.close();
+        }
+    }
+
+    @Test
+    void reload_clears_use_places_and_content_shards_only_on_successful_switch(
+            @TempDir Path outputDir, @TempDir Path indexDir) throws Exception {
+        assertTrue(APK_A.exists(), "fixture missing: " + APK_A);
+        assertTrue(APK_B.exists(), "fixture missing: " + APK_B);
+
+        HeadlessJadxWrapper wrapper = new HeadlessJadxWrapper(List.of(APK_A), outputDir.toFile(), 1);
+        try {
+            wrapper.load();
+            wrapper.addReloadInvalidationHook(WarmupManager::resetIdentityForReload);
+
+            List<JavaClass> classesA = UsageGraphIndex.sortByFullName(wrapper.getClasses());
+            int[][] adjA = new int[classesA.size()][];
+            int[][] upA = new int[classesA.size()][];
+            for (int i = 0; i < classesA.size(); i++) {
+                adjA[i] = new int[0];
+                upA[i] = new int[0];
+            }
+            assertTrue(UsageGraphIndex.bulkRestore(classesA, adjA));
+            UsePlacesIndex.assignIds(classesA);
+            assertTrue(UsePlacesIndex.bulkRestore(upA));
+
+            // Build & load a ContentShard for APK A
+            String hashA = "test-hash-apk-a-00000001";
+            List<ShardCatalog.ShardEntry> entries;
+            try (ContentShardBuilder builder = new ContentShardBuilder(indexDir, hashA, 1024 * 1024)) {
+                builder.addClass(0, "class Alpha { static { System.loadLibrary(\"foo\"); } }");
+                builder.close();
+                entries = builder.writtenShards();
+            }
+            ShardCatalog.write(indexDir, hashA, entries);
+            ContentShardIndex.loadCatalog(indexDir, hashA);
+
+            assertTrue(UsageGraphIndex.isReady(), "precondition: UsageGraphIndex ready for APK A");
+            assertTrue(UsePlacesIndex.isReady(), "precondition: UsePlacesIndex ready for APK A");
+            assertTrue(ContentShardIndex.isBuilt(), "precondition: ContentShardIndex built for APK A");
+
+            // 1) A reload that fails to acquire writeLock must NOT wipe APK A's indices
+            wrapper.setReloadLockTimeoutMillis(150);
+            assertTrue(wrapper.tryAcquireAnalysisAccess());
+            try {
+                assertTrue(wrapper.beginReload());
+                boolean timedOut = false;
+                try {
+                    wrapper.reloadReserved(List.of(APK_B), outputDir.toFile(), 1);
+                } catch (HeadlessJadxWrapper.ReloadLockTimeoutException expected) {
+                    timedOut = true;
+                }
+                assertTrue(timedOut, "reload must time out while analysis read lock is held");
+                assertTrue(UsageGraphIndex.isReady(),
+                        "timed-out reload must keep APK A's UsageGraphIndex intact");
+                assertTrue(UsePlacesIndex.isReady(),
+                        "timed-out reload must keep APK A's UsePlacesIndex intact");
+                assertTrue(ContentShardIndex.isBuilt(),
+                        "timed-out reload must keep APK A's ContentShardIndex intact");
+            } finally {
+                wrapper.releaseAnalysisAccess();
+            }
+
+            // 2) Once the read lock is released, a successful reload to APK B clears all three
+            wrapper.setReloadLockTimeoutMillis(30_000);
+            wrapper.reload(List.of(APK_B), outputDir.toFile(), 1);
+
+            assertFalse(UsageGraphIndex.isReady(), "UsageGraphIndex must be cleared on reload");
+            assertFalse(UsePlacesIndex.isReady(), "UsePlacesIndex must be cleared on reload");
+            assertFalse(ContentShardIndex.isBuilt(), "ContentShardIndex must be cleared on reload");
+        } finally {
+            wrapper.close();
         }
     }
 
