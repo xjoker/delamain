@@ -301,14 +301,29 @@ public class DelamainServer {
         // Memory config — always accessible (no APK required), no auth guard
         new MemoryConfigRoutes().register(app, authConfig);
 
-        // GET /health — always accessible, no auth required
+        // GET /health — always accessible, no auth required (also accepts Bearer header).
+        // Kept lock-free and O(1) so multi-instance pool routers can probe N sidecars in <10ms.
         app.get("/health", ctx -> {
+            boolean loaded = wrapper.isLoaded();
+            HeadlessJadxWrapper.LoadState loadState = wrapper.getLoadState();
+            boolean busy = wrapper.isReloadPending()
+                    || loadState == HeadlessJadxWrapper.LoadState.LOADING;
+            Object warmupPhaseObj = com.zin.delamain.index.WarmupManager.getStatus().get("phase");
+            String warmupStatus = warmupPhaseObj != null
+                    ? warmupPhaseObj.toString().toLowerCase(java.util.Locale.ROOT)
+                    : "idle";
+
             Map<String, Object> resp = new HashMap<>();
             resp.put("status", "healthy");
             resp.put("version", com.zin.delamain.utils.AppVersion.get());
             resp.put("jadx_version", jadx.core.Jadx.getVersion());
-            resp.put("apk_loaded", wrapper.isLoaded());
-            resp.put("load_state", wrapper.getLoadState().name().toLowerCase());
+            resp.put("loaded", loaded);
+            resp.put("apk_loaded", loaded);
+            resp.put("apk_hash", loaded ? com.zin.delamain.index.WarmupManager.getCurrentInputHash() : null);
+            resp.put("package_name", loaded ? wrapper.getApkPackageName() : null);
+            resp.put("warmup_status", warmupStatus);
+            resp.put("busy", busy);
+            resp.put("load_state", loadState.name().toLowerCase(java.util.Locale.ROOT));
             if (wrapper.getLoadError() != null) {
                 resp.put("load_error", wrapper.getLoadError());
             }

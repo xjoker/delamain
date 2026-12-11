@@ -4,24 +4,58 @@
 # to become healthy, then runs the Python gateway in the foreground on
 # 0.0.0.0:8651 (the only port EXPOSEd/published).
 #
-# This script stays PID 1 (no exec into the gateway) so it can trap
-# SIGTERM/SIGINT and forward them to both children for a clean shutdown --
+# Sidecar / backend-only mode (DELAMAIN_BACKEND_ONLY=true):
+#   Launches ONLY the Java Javalin REST backend (skipping the Python FastMCP
+#   gateway) and defaults JADX_BIND_HOST to 0.0.0.0 so external callers (e.g.
+#   a multi-instance sidecar pool router) can talk directly to :8650 with zero
+#   MCP-over-MCP overhead and lower container RAM.
+#
+# In fused mode this script stays PID 1 (no exec into the gateway) so it can
+# trap SIGTERM/SIGINT and forward them to both children for a clean shutdown --
 # otherwise `docker stop` would only reach whichever process happened to be
 # PID 1 and the other would be left running/orphaned.
 #
 # Java <-> gateway auth uses an internal-only token (JADX_INTERNAL_TOKEN env,
-# or a random one generated here) that is never exposed to MCP clients. The
-# MCP client whitelist is a separate, unrelated env: DELAMAIN_AUTH_TOKENS.
+# falling back to DELAMAIN_AUTH_TOKEN, or a random one generated here) that is
+# never exposed to MCP clients. The MCP client whitelist is a separate,
+# unrelated env: DELAMAIN_AUTH_TOKENS.
 set -eu
 
-JAVA_HEALTH_URL="http://127.0.0.1:8650/health"
+case "${DELAMAIN_BACKEND_ONLY:-false}" in
+    true|TRUE|True|1|yes|YES)
+        BACKEND_ONLY=true
+        ;;
+    *)
+        BACKEND_ONLY=false
+        ;;
+esac
+
+JAVA_PORT="${DELAMAIN_PORT:-8650}"
+if [ -n "${JADX_BIND_HOST:-}" ]; then
+    JAVA_BIND_HOST="${JADX_BIND_HOST}"
+elif [ "${BACKEND_ONLY}" = "true" ]; then
+    JAVA_BIND_HOST="0.0.0.0"
+else
+    JAVA_BIND_HOST="127.0.0.1"
+fi
+
+if [ "${JAVA_BIND_HOST}" = "0.0.0.0" ] || [ "${JAVA_BIND_HOST}" = "::" ]; then
+    JAVA_HEALTH_HOST="127.0.0.1"
+else
+    JAVA_HEALTH_HOST="${JAVA_BIND_HOST}"
+fi
+JAVA_HEALTH_URL="http://${JAVA_HEALTH_HOST}:${JAVA_PORT}/health"
 JAVA_HEALTH_TIMEOUT_SECS="${JADX_JAVA_STARTUP_TIMEOUT:-120}"
 
 JAVA_PID=""
 GATEWAY_PID=""
 
-# --- internal token: reuse if provided, else generate a random one shared
-# only between the two processes inside this container. ---
+# --- internal token: reuse JADX_INTERNAL_TOKEN (or DELAMAIN_AUTH_TOKEN) if
+# provided, else generate a random one shared only between the two processes
+# inside this container. ---
+if [ -z "${JADX_INTERNAL_TOKEN:-}" ] && [ -n "${DELAMAIN_AUTH_TOKEN:-}" ]; then
+    JADX_INTERNAL_TOKEN="${DELAMAIN_AUTH_TOKEN}"
+fi
 if [ -z "${JADX_INTERNAL_TOKEN:-}" ]; then
     JADX_INTERNAL_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 fi
@@ -65,12 +99,25 @@ JAVA_OPTS_RESOLVED="$(cd /app/gateway && JAVA_OPTS="${JAVA_OPTS:-}" python3 -m s
 # one non-deterministically -- meaning the log format and default level of the backend would
 # depend on classpath scan order. (The api/binding version mismatch that made the backend log
 # NOTHING at all is fixed in pom.xml; see PackagedLoggingBindingTest.)
+if [ "${BACKEND_ONLY}" = "true" ]; then
+    echo "Starting delamain in backend-only sidecar mode on ${JAVA_BIND_HOST}:${JAVA_PORT} (Python FastMCP gateway disabled)"
+    # shellcheck disable=SC2086  # intentional word-splitting so multiple flags pass through
+    exec java ${JAVA_OPTS_RESOLVED} -Dslf4j.provider=org.slf4j.simple.SimpleServiceProvider \
+        -cp "/app/delamain.jar:${JADX_JAR}" \
+        com.zin.delamain.Main \
+        --port "${JAVA_PORT}" \
+        --bind "${JAVA_BIND_HOST}" \
+        --auth-token "${JADX_INTERNAL_TOKEN}" \
+        --index-dir /data/indices \
+        --output-dir /data/output
+fi
+
 # shellcheck disable=SC2086  # intentional word-splitting so multiple flags pass through
 java ${JAVA_OPTS_RESOLVED} -Dslf4j.provider=org.slf4j.simple.SimpleServiceProvider \
     -cp "/app/delamain.jar:${JADX_JAR}" \
     com.zin.delamain.Main \
-    --port 8650 \
-    --bind 127.0.0.1 \
+    --port "${JAVA_PORT}" \
+    --bind "${JAVA_BIND_HOST}" \
     --auth-token "${JADX_INTERNAL_TOKEN}" \
     --index-dir /data/indices \
     --output-dir /data/output &
@@ -111,7 +158,7 @@ cd /app/gateway
 python3 main.py \
     --host 0.0.0.0 \
     --port 8651 \
-    --jadx 127.0.0.1:8650 \
+    --jadx "${JAVA_HEALTH_HOST}:${JAVA_PORT}" \
     --auth-token "${JADX_INTERNAL_TOKEN}" \
     ${GATEWAY_CONFIG_ARGS} &
 GATEWAY_PID=$!

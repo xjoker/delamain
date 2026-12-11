@@ -18,23 +18,42 @@ FROM azul/zulu-openjdk-debian:25.0.3-jdk AS java-builder
 WORKDIR /build
 
 ARG MAVEN_VERSION=3.9.9
+ARG MAVEN_DIST_URL=
+ARG MAVEN_MIRROR_URL=
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends curl ca-certificates unzip; \
-    curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" \
-         -o /tmp/maven.tar.gz; \
+    MAVEN_URL="${MAVEN_DIST_URL:-https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz}"; \
+    curl -fsSL "${MAVEN_URL}" -o /tmp/maven.tar.gz; \
     tar -xzf /tmp/maven.tar.gz -C /opt; \
     ln -s "/opt/apache-maven-${MAVEN_VERSION}/bin/mvn" /usr/local/bin/mvn; \
     rm -f /tmp/maven.tar.gz; \
+    if [ -n "${MAVEN_MIRROR_URL}" ]; then \
+        mkdir -p /root/.m2; \
+        printf '%s\n' \
+            '<settings>' \
+            '  <mirrors>' \
+            '    <mirror>' \
+            '      <id>custom-mirror</id>' \
+            '      <name>Custom Maven Mirror</name>' \
+            "      <url>${MAVEN_MIRROR_URL}</url>" \
+            '      <mirrorOf>*</mirrorOf>' \
+            '    </mirror>' \
+            '  </mirrors>' \
+            '</settings>' \
+            > /root/.m2/settings.xml; \
+    fi; \
     mvn -v
 
 # jadx-all is NOT published to Maven Central (only jadx-core / jadx-cli etc. are).
 # Pull the official release zip and install jadx-all into the builder's local m2.
 ARG JADX_VERSION=1.5.6
 ARG JADX_ZIP_SHA256=545ea2be9c242511bc145755cf4bda2485ade42966e096f8b4d3da2a230e8974
+ARG JADX_DOWNLOAD_URL=
 RUN set -eux; \
+    JADX_URL="${JADX_DOWNLOAD_URL:-https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip}"; \
     curl -fSL --retry 5 --retry-delay 3 --retry-all-errors \
-         "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" \
+         "${JADX_URL}" \
          -o /tmp/jadx.zip; \
     echo "${JADX_ZIP_SHA256}  /tmp/jadx.zip" | sha256sum -c -; \
     unzip -q /tmp/jadx.zip -d /tmp/jadx; \
@@ -63,8 +82,14 @@ RUN mvn -DskipTests clean package -q
 # ---------------------------------------------------------------------------
 FROM python:3.11-slim-bookworm AS py-deps
 WORKDIR /build
+ARG PIP_MIRROR_URL=
 COPY gateway/requirements.lock ./
-RUN pip3 install --no-cache-dir --require-hashes --target=/pydeps -r requirements.lock && \
+RUN set -eux; \
+    if [ -n "${PIP_MIRROR_URL}" ]; then \
+        pip3 install --no-cache-dir --require-hashes -i "${PIP_MIRROR_URL}" --target=/pydeps -r requirements.lock; \
+    else \
+        pip3 install --no-cache-dir --require-hashes --target=/pydeps -r requirements.lock; \
+    fi; \
     rm -rf /root/.cache
 
 # ---------------------------------------------------------------------------
