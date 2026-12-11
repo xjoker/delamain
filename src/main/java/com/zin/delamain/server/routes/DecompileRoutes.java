@@ -482,6 +482,26 @@ public class DecompileRoutes {
         });
 
     /**
+     * Clears the bounded full-class Smali cache. Must be invoked on APK reload so a newly loaded
+     * APK never serves stale Smali from a previous APK for colliding raw class names (e.g. {@code a.a}).
+     */
+    public static void clearSmaliCache() {
+        smaliCache.clear();
+    }
+
+    static int smaliCacheSize() {
+        return smaliCache.size();
+    }
+
+    static void putSmaliCacheForTest(String rawKey, String smali) {
+        smaliCache.put(rawKey, smali);
+    }
+
+    static String getSmaliCacheForTest(String rawKey) {
+        return smaliCache.get(rawKey);
+    }
+
+    /**
      * Handles {@code /smali-of-method}.
      *
      * <p>Extracts a single method's {@code .method ... .end method} smali block from its

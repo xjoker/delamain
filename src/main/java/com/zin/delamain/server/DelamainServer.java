@@ -268,11 +268,12 @@ public class DelamainServer {
         // --- Instantiate route groups ---
         PaginationUtils paginationUtils = new PaginationUtils();
 
-        // RenameStorage: store renames in user home dir under .delamain/
+        // RenameStorage: store renames in user home dir under .delamain/, scoped per APK hash
         RenameStorage renameStorage = null;
         try {
             renameStorage = new RenameStorage(
-                Paths.get(System.getProperty("user.home"), ".delamain", "renames"));
+                Paths.get(System.getProperty("user.home"), ".delamain", "renames"),
+                HeadlessJadxWrapper.computeFastInputHash(wrapper.getInputFiles()));
         } catch (Exception e) {
             logger.warn("Failed to initialise RenameStorage, rename persistence disabled: {}", e.getMessage());
         }
@@ -295,8 +296,20 @@ public class DelamainServer {
         new BatchRoutes(wrapper, paginationUtils, searchRoutes).register(app, authConfig);
         new XrefsRoutes(wrapper, paginationUtils).register(app, authConfig);
         new MethodRoutes(wrapper).register(app, authConfig);
-        new ResourceRoutes(wrapper, paginationUtils).register(app, authConfig);
+        ResourceRoutes resourceRoutes = new ResourceRoutes(wrapper, paginationUtils);
+        resourceRoutes.register(app, authConfig);
         new RefactoringRoutes(wrapper, renameStorage).register(app, authConfig);
+
+        // Register cross-APK reload invalidation hooks under the reload write lock so APK B never
+        // observes stale Smali, resource caches, async xref tickets, or renames from APK A.
+        wrapper.addReloadInvalidationHook(DecompileRoutes::clearSmaliCache);
+        wrapper.addReloadInvalidationHook(resourceRoutes::clearCaches);
+        wrapper.addReloadInvalidationHook(XrefsRoutes::clearTickets);
+        if (renameStorage != null) {
+            final RenameStorage finalRenameStorage = renameStorage;
+            wrapper.addReloadInvalidationHook(() -> finalRenameStorage.switchApkHash(
+                    HeadlessJadxWrapper.computeFastInputHash(wrapper.getInputFiles())));
+        }
 
         // Memory config — always accessible (no APK required), no auth guard
         new MemoryConfigRoutes().register(app, authConfig);
@@ -313,21 +326,37 @@ public class DelamainServer {
                     ? warmupPhaseObj.toString().toLowerCase(java.util.Locale.ROOT)
                     : "idle";
 
+            boolean oom = isOomDetected();
+            java.util.List<String> inputPaths = new java.util.ArrayList<>();
+            if (loaded) {
+                for (java.io.File f : wrapper.getInputFiles()) {
+                    try {
+                        inputPaths.add(f.getCanonicalPath());
+                    } catch (java.io.IOException e) {
+                        inputPaths.add(f.getAbsolutePath());
+                    }
+                }
+            }
+
             Map<String, Object> resp = new HashMap<>();
-            resp.put("status", "healthy");
+            resp.put("status", oom ? "oom_detected" : "healthy");
             resp.put("version", com.zin.delamain.utils.AppVersion.get());
             resp.put("jadx_version", jadx.core.Jadx.getVersion());
             resp.put("loaded", loaded);
             resp.put("apk_loaded", loaded);
             resp.put("apk_hash", loaded ? com.zin.delamain.index.WarmupManager.getCurrentInputHash() : null);
             resp.put("package_name", loaded ? wrapper.getApkPackageName() : null);
+            resp.put("input_paths", inputPaths);
             resp.put("warmup_status", warmupStatus);
             resp.put("busy", busy);
             resp.put("load_state", loadState.name().toLowerCase(java.util.Locale.ROOT));
             if (wrapper.getLoadError() != null) {
                 resp.put("load_error", wrapper.getLoadError());
             }
-            resp.put("oom_detected", isOomDetected());
+            resp.put("oom_detected", oom);
+            if (oom) {
+                resp.put("restart_required", true);
+            }
 
             resp.put("search_lock", com.zin.delamain.utils.JadxSearchLock.getStatus());
             // /health keeps analysis_lock/requests/last_reload_error flattened at the top level
@@ -344,7 +373,11 @@ public class DelamainServer {
             mem.put("usage_percentage", max > 0 ? (int) (used * 100 / max) : 0);
             resp.put("memory", mem);
 
-            ctx.json(resp);
+            if (oom) {
+                ctx.status(503).json(resp);
+            } else {
+                ctx.json(resp);
+            }
         });
 
         // GET /apk-info — basic info about loaded file(s)
@@ -542,6 +575,15 @@ public class DelamainServer {
 
     public static boolean isOomDetected() {
         return System.getProperties().containsKey(JVM_OOM_KEY);
+    }
+
+    /** Package-private test seam for exercising the OOM circuit-breaker and /health 503 path. */
+    static void setOomDetectedForTest(boolean detected) {
+        if (detected) {
+            System.getProperties().put(JVM_OOM_KEY, System.currentTimeMillis());
+        } else {
+            System.getProperties().remove(JVM_OOM_KEY);
+        }
     }
 
     // -------------------------------------------------------------------------

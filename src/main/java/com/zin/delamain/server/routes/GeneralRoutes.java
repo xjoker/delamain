@@ -6,10 +6,12 @@ import com.google.gson.reflect.TypeToken;
 import com.zin.delamain.core.ApkIdentity;
 import com.zin.delamain.core.HeadlessJadxWrapper;
 import com.zin.delamain.index.CodeContentIndex;
+import com.zin.delamain.index.CodeStore;
 import com.zin.delamain.index.UsageGraphIndex;
 import com.zin.delamain.index.UsePlacesIndex;
 import com.zin.delamain.index.WarmupManager;
 import com.zin.delamain.index.shard.ContentShardIndex;
+import com.zin.delamain.index.shard.TermLookupResult;
 import com.zin.delamain.server.AuthConfig;
 import com.zin.delamain.utils.ClassCacheManager;
 import com.zin.delamain.utils.FridaTypeConverter;
@@ -22,6 +24,7 @@ import io.javalin.http.Context;
 import jadx.api.JavaClass;
 import jadx.api.JavaMethod;
 import jadx.core.dex.instructions.args.ArgType;
+import jadx.core.dex.instructions.args.PrimitiveType;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -206,7 +209,22 @@ public class GeneralRoutes {
                 return;
             }
 
-            if (!JadxSearchLock.tryAcquire(5)) {
+            Object phaseObj = WarmupManager.getStatus().get("phase");
+            String phase = phaseObj != null ? phaseObj.toString() : "";
+            CodeStore cs = WarmupManager.codeStore();
+            boolean codeStoreReady = cs != null && cs.isComplete();
+            boolean shardReady = ContentShardIndex.isBuilt();
+            boolean warmupReady = "DONE".equals(phase)
+                    || "FAST_RESTORE".equals(phase)
+                    || codeStoreReady
+                    || shardReady;
+
+            // Lock-free fast path: native method enumeration is pure metadata, and when
+            // CodeStore or ContentShardIndex is ready (including during FAST_RESTORE),
+            // collectLoadedLibraries reads disk/mmap/in-memory cache without touching
+            // cls.getCode() or holding JadxSearchLock.
+            boolean needsSearchLock = warmupReady && !codeStoreReady && !shardReady;
+            if (needsSearchLock && !JadxSearchLock.tryAcquire(5)) {
                 ctx.status(503).json(Map.of(
                     "error", "Decompilation operation in progress",
                     "retry_after", JadxSearchLock.RETRY_AFTER_SECONDS
@@ -216,16 +234,11 @@ public class GeneralRoutes {
             Map<String, Object> response;
             try {
                 List<JavaClass> allClasses = wrapper.getClassesWithInners();
-                // Bug 2 fix: gate the .so/loadLibrary scan on warmup being fully DONE. Before this,
-                // collectLoadedLibraries() ran an unbounded cls.getCode() over every class in the
-                // APK regardless of cache state — on a cold, un-warmed large APK (production report:
-                // XHS, 138k classes) this blew the >120s request timeout and spiked memory. Native
-                // method enumeration is pure metadata (getMethods()/getAccessFlags(), no decompile)
-                // so it always stays fast and is never gated.
-                boolean warmupReady = "DONE".equals(WarmupManager.getStatus().get("phase"));
                 response = buildNativeSurface(allClasses, warmupReady);
             } finally {
-                JadxSearchLock.release();
+                if (needsSearchLock) {
+                    JadxSearchLock.release();
+                }
             }
             ctx.json(response);
         } catch (Exception e) {
@@ -278,7 +291,8 @@ public class GeneralRoutes {
 
     /**
      * Enumerates every declared {@code native} method across {@code classes}, with Frida-style
-     * parameter types and a JNI mangled-name candidate ({@link #jniNameCandidate}).
+     * parameter types, full JVM descriptor, return type, static flag, and both short-form and
+     * long-form JNI mangled-name candidates ({@link #jniNameCandidate}, {@link #jniLongName}).
      */
     static List<Map<String, Object>> collectNativeMethods(Iterable<JavaClass> classes) {
         List<Map<String, Object>> result = new ArrayList<>();
@@ -295,24 +309,44 @@ public class GeneralRoutes {
                 }
                 String rawClassName = JadxApiAdapter.getClassRawName(cls);
                 String rawMethodName = JadxApiAdapter.getMethodRawName(method);
+                boolean isStatic = method.getAccessFlags().isStatic();
 
                 List<String> paramTypesFrida = new ArrayList<>();
+                StringBuilder paramDescriptors = new StringBuilder();
                 try {
                     for (ArgType argType : method.getArguments()) {
                         paramTypesFrida.add(FridaTypeConverter.toFridaType(argType));
+                        paramDescriptors.append(argTypeToJvmDescriptor(argType));
                     }
                 } catch (Exception e) {
                     logger.debug("Failed to resolve native method args for {}.{}: {}",
                         cls.getFullName(), method.getName(), e.getMessage());
                 }
 
+                ArgType retArgType = null;
+                try {
+                    retArgType = method.getReturnType();
+                } catch (Exception e) {
+                    logger.debug("Failed to resolve native return type for {}.{}: {}",
+                        cls.getFullName(), method.getName(), e.getMessage());
+                }
+                String returnType = FridaTypeConverter.toFridaType(retArgType);
+                String jvmDescriptor = "(" + paramDescriptors + ")" + argTypeToJvmDescriptor(retArgType);
+                String jniShort = jniNameCandidate(rawClassName, rawMethodName);
+                String jniLong = jniLongName(rawClassName, rawMethodName, paramDescriptors.toString());
+
                 Map<String, Object> entry = new LinkedHashMap<>();
                 entry.put("class_name", cls.getFullName());
                 entry.put("raw_class_name", rawClassName);
                 entry.put("method_name", method.getName());
                 entry.put("raw_method_name", rawMethodName);
+                entry.put("is_static", isStatic);
+                entry.put("jvm_descriptor", jvmDescriptor);
+                entry.put("return_type", returnType);
                 entry.put("param_types_frida", paramTypesFrida);
-                entry.put("jni_name_candidate", jniNameCandidate(rawClassName, rawMethodName));
+                entry.put("jni_name_candidate", jniShort);
+                entry.put("jni_short_name", jniShort);
+                entry.put("jni_long_name", jniLong);
                 result.add(entry);
             }
         }
@@ -324,64 +358,169 @@ public class GeneralRoutes {
      * in {@code classes} and returns the loaded library-name literal(s) plus the class each was
      * found in.
      *
-     * <p><b>Implementation note.</b> JADX frees a method's raw bytecode instructions after code
-     * generation (memory-footprint tradeoff for very large APKs — see this class's
-     * {@code index-stats}/warmup-adjacent code for the same concern), so a pre-decompile
-     * bytecode-level structural filter is not viable here: {@code MethodNode#getInstructions()}
-     * is {@code null} both before AND after {@code getCode()} runs. This scans decompiled source
-     * text directly instead (same text-scan approach as {@link DecompileRoutes}'s marker-count
-     * diagnostic). {@code getCode()} itself is cache-first (JADX's {@code ICodeCache} /
-     * this project's warm cache), so calling this after {@code warm_cache} has completed is fast;
-     * calling it cold on an un-warmed multi-hundred-thousand-class APK decompiles every class and
-     * may take a while — that cost is expected to be paid once per reverse-engineering session,
-     * not on a hot path.</p>
+     * <p>When {@link ContentShardIndex} is built and/or {@link WarmupManager#codeStore()} is
+     * complete (including during {@code FAST_RESTORE}), scans candidates lock-free via the shard
+     * trigram index and disk-backed {@link CodeStore} instead of calling {@code cls.getCode()}
+     * across 200k+ classes.</p>
      */
     static List<Map<String, Object>> collectLoadedLibraries(Iterable<JavaClass> classes) {
         List<Map<String, Object>> result = new ArrayList<>();
         LinkedHashSet<String> seen = new LinkedHashSet<>();
+        CodeStore cs = WarmupManager.codeStore();
+        boolean codeStoreReady = cs != null && cs.isComplete();
+        boolean shardReady = ContentShardIndex.isBuilt();
+
+        if (shardReady) {
+            TermLookupResult lookup = ContentShardIndex.candidatesForTerm("System.load");
+            // 1. Scan trigram-matched candidate classes from shards.
+            lookup.candidates.forEach((org.roaringbitmap.IntConsumer) id -> {
+                JavaClass cls = CodeContentIndex.resolveClass(id);
+                if (cls == null) return;
+                String code = readCodeForLibraryScan(cls, cs, !codeStoreReady);
+                extractLoadedLibrariesFromCode(cls, code, seen, result);
+            });
+            // 2. Scan only classes not covered/excluded by shards (soundness guard, usually 0).
+            for (JavaClass cls : classes) {
+                int id = CodeContentIndex.idOf(cls);
+                if (id >= 0 && (lookup.isCovered(id) || ContentShardIndex.isExcluded(id))) {
+                    continue;
+                }
+                String code = readCodeForLibraryScan(cls, cs, !codeStoreReady);
+                extractLoadedLibrariesFromCode(cls, code, seen, result);
+            }
+            return result;
+        }
+
+        if (codeStoreReady) {
+            // Lock-free scan from in-memory cache + disk-backed CodeStore (no cls.getCode()).
+            for (JavaClass cls : classes) {
+                String code = readCodeForLibraryScan(cls, cs, false);
+                extractLoadedLibrariesFromCode(cls, code, seen, result);
+            }
+            return result;
+        }
+
+        // Legacy / test fallback when neither ContentShardIndex nor CodeStore is populated.
         for (JavaClass cls : classes) {
-            String code;
-            try {
-                code = cls.getCode();
-            } catch (Exception e) {
-                logger.debug("Failed to decompile {} while scanning for loadLibrary: {}", cls.getFullName(), e.getMessage());
-                continue;
-            }
-            if (code == null || !code.contains("System.load")) continue;
-
-            Matcher matcher = LOAD_LIBRARY_LITERAL.matcher(code);
-            while (matcher.find()) {
-                String libName = matcher.group(1);
-                if (libName.isEmpty()) continue;
-                String dedupeKey = libName + "@" + cls.getFullName();
-                if (!seen.add(dedupeKey)) continue;
-
-                Map<String, Object> entry = new LinkedHashMap<>();
-                entry.put("name", libName);
-                entry.put("found_in_class", cls.getFullName());
-                result.add(entry);
-            }
+            String code = readCodeForLibraryScan(cls, cs, true);
+            extractLoadedLibrariesFromCode(cls, code, seen, result);
         }
         return result;
     }
 
-    /**
-     * Builds a JNI short-form mangled-name candidate: {@code Java_<class>_<method>}, escaping per
-     * the JNI spec's short-name rules — package/class {@code '.'} separators become {@code '_'},
-     * and any original {@code '_'} in a package/class/method component becomes {@code "_1"} (so
-     * the two never collide). Original underscores must be escaped BEFORE dots are converted, or
-     * a freshly-created '_' (from a dot) would be indistinguishable from a genuine one.
-     *
-     * <p>Overloaded natives may actually be exported under the JNI long-form (signature-suffixed)
-     * symbol instead — this candidate is a starting point for the Ghidra/unidbg symbol search,
-     * not a guaranteed exact export name.</p>
-     */
-    static String jniNameCandidate(String rawClassName, String rawMethodName) {
-        return "Java_" + escapeJniComponent(rawClassName) + "_" + escapeJniComponent(rawMethodName);
+    private static String readCodeForLibraryScan(JavaClass cls, CodeStore cs, boolean allowLiveDecompile) {
+        String code = ClassCacheManager.getCachedCode(cls.getFullName());
+        if (code != null) {
+            return code;
+        }
+        if (cs != null) {
+            code = cs.get(JadxApiAdapter.getClassRawName(cls));
+            if (code != null) {
+                return code;
+            }
+        }
+        if (!allowLiveDecompile) {
+            return null;
+        }
+        try {
+            return cls.getCode();
+        } catch (Exception e) {
+            logger.debug("Failed to decompile {} while scanning for loadLibrary: {}", cls.getFullName(), e.getMessage());
+            return null;
+        }
     }
 
-    private static String escapeJniComponent(String s) {
-        if (s == null) return "";
-        return s.replace("_", "_1").replace(".", "_");
+    private static void extractLoadedLibrariesFromCode(
+            JavaClass cls, String code, LinkedHashSet<String> seen, List<Map<String, Object>> result) {
+        if (code == null || !code.contains("System.load")) return;
+        Matcher matcher = LOAD_LIBRARY_LITERAL.matcher(code);
+        while (matcher.find()) {
+            String libName = matcher.group(1);
+            if (libName.isEmpty()) continue;
+            String dedupeKey = libName + "@" + cls.getFullName();
+            if (!seen.add(dedupeKey)) continue;
+
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("name", libName);
+            entry.put("found_in_class", cls.getFullName());
+            result.add(entry);
+        }
+    }
+
+    /**
+     * Converts a JADX {@link ArgType} to its standard JVM type descriptor
+     * (e.g. {@code int} → {@code "I"}, {@code java.lang.String} → {@code "Ljava/lang/String;"},
+     * {@code byte[]} → {@code "[B"}, {@code void}/{@code null} → {@code "V"}).
+     */
+    static String argTypeToJvmDescriptor(ArgType type) {
+        if (type == null) {
+            return "V";
+        }
+        if (type.isArray()) {
+            return "[".repeat(type.getArrayDimension()) + argTypeToJvmDescriptor(type.getArrayRootElement());
+        }
+        if (type.isPrimitive()) {
+            PrimitiveType pt = type.getPrimitiveType();
+            if (pt == null) return "V";
+            switch (pt) {
+                case BOOLEAN: return "Z";
+                case BYTE:    return "B";
+                case CHAR:    return "C";
+                case SHORT:   return "S";
+                case INT:     return "I";
+                case LONG:    return "J";
+                case FLOAT:   return "F";
+                case DOUBLE:  return "D";
+                case VOID:    return "V";
+                default:      return "V";
+            }
+        }
+        if (type.isObject()) {
+            return "L" + type.getObject().replace('.', '/') + ";";
+        }
+        return "Ljava/lang/Object;";
+    }
+
+    /**
+     * Builds a JNI short-form mangled-name candidate: {@code Java_<class>_<method>}, escaping per
+     * the JNI spec's rules: {@code '_'} → {@code "_1"}, {@code ';'} → {@code "_2"},
+     * {@code '['} → {@code "_3"}, {@code '.'}/{@code '/'} → {@code '_'}, and non-alphanumeric
+     * characters (such as {@code '$'} in inner classes) → {@code "_0xxxx"}.
+     */
+    static String jniNameCandidate(String rawClassName, String rawMethodName) {
+        return "Java_" + escapeJni(rawClassName) + "_" + escapeJni(rawMethodName);
+    }
+
+    /**
+     * Builds the JNI long-form mangled name for overloaded native methods:
+     * {@code Java_<escapedClass>_<escapedMethod>__<escapedParamDescriptors>}.
+     *
+     * @param paramDescriptorsOnly parameter part of the JVM descriptor without parentheses
+     *                             (e.g. {@code "Ljava/lang/String;[B"})
+     */
+    static String jniLongName(String rawClassName, String rawMethodName, String paramDescriptorsOnly) {
+        return jniNameCandidate(rawClassName, rawMethodName) + "__" + escapeJni(paramDescriptorsOnly);
+    }
+
+    static String escapeJni(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length() + 16);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                sb.append(c);
+            } else if (c == '.' || c == '/') {
+                sb.append('_');
+            } else if (c == '_') {
+                sb.append("_1");
+            } else if (c == ';') {
+                sb.append("_2");
+            } else if (c == '[') {
+                sb.append("_3");
+            } else {
+                sb.append(String.format("_0%04x", (int) c));
+            }
+        }
+        return sb.toString();
     }
 }

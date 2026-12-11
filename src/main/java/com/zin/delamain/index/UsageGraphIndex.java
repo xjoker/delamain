@@ -40,37 +40,66 @@ public final class UsageGraphIndex {
 
     private static final Logger logger = LoggerFactory.getLogger(UsageGraphIndex.class);
 
-    // classToReferrers[targetId] = source-class ids that reference the target ("who calls X").
-    private static volatile int[][] classToReferrers = null;
-    // classToCallees[srcId] = target-class ids that src references ("what X calls") — the
-    // transpose of classToReferrers, derived in one pass at build/restore (no extra harvest).
-    private static volatile int[][] classToCallees = null;
-    private static volatile JavaClass[] idToClass = null;
-    private static volatile IdentityHashMap<JavaClass, Integer> classToId = null;
-    private static volatile boolean ready = false;
-    private static volatile long edgeCount = 0;
+    /** Immutable ID mapping built before edge harvesting or restore; never read directly by queries. */
+    private static final class IdMapping {
+        final JavaClass[] idToClass;
+        final IdentityHashMap<JavaClass, Integer> classToId;
+
+        IdMapping(JavaClass[] idToClass, IdentityHashMap<JavaClass, Integer> classToId) {
+            this.idToClass = idToClass;
+            this.classToId = classToId;
+        }
+    }
+
+    /**
+     * Immutable, self-consistent graph snapshot published atomically via a single volatile
+     * reference. Concurrent readers grab {@code snapshot} once and therefore can never observe
+     * newly assigned class IDs mixed with stale adjacency lists from a previous APK/build.
+     */
+    private static final class Snapshot {
+        final JavaClass[] idToClass;
+        final IdentityHashMap<JavaClass, Integer> classToId;
+        final int[][] classToReferrers;
+        final int[][] classToCallees;
+        final long edgeCount;
+
+        Snapshot(JavaClass[] idToClass,
+                 IdentityHashMap<JavaClass, Integer> classToId,
+                 int[][] classToReferrers,
+                 int[][] classToCallees,
+                 long edgeCount) {
+            this.idToClass = idToClass;
+            this.classToId = classToId;
+            this.classToReferrers = classToReferrers;
+            this.classToCallees = classToCallees;
+            this.edgeCount = edgeCount;
+        }
+    }
+
+    private static volatile Snapshot snapshot = null;
+    private static volatile IdMapping pendingIds = null;
 
     private UsageGraphIndex() {}
 
     public static boolean isReady() {
-        return ready;
+        return snapshot != null;
     }
 
     public static int classCount() {
-        JavaClass[] arr = idToClass;
-        return arr == null ? 0 : arr.length;
+        Snapshot s = snapshot;
+        if (s != null) {
+            return s.idToClass.length;
+        }
+        IdMapping p = pendingIds;
+        return p == null ? 0 : p.idToClass.length;
     }
 
     public static long edgeCount() {
-        return edgeCount;
+        Snapshot s = snapshot;
+        return s == null ? 0 : s.edgeCount;
     }
 
-    /**
-     * Builds the deterministic id mapping from the given classes (must be sorted by full name)
-     * and returns it, WITHOUT harvesting edges. Used on the persistent-restore path so that
-     * loaded edge ids resolve against the current session's classes.
-     */
-    public static void assignIds(List<JavaClass> sortedClasses) {
+    private static IdMapping buildIdMapping(List<JavaClass> sortedClasses) {
         int n = sortedClasses.size();
         JavaClass[] id2c = new JavaClass[n];
         IdentityHashMap<JavaClass, Integer> c2id = new IdentityHashMap<>(n * 2);
@@ -79,21 +108,29 @@ public final class UsageGraphIndex {
             id2c[i] = c;
             c2id.put(c, i);
         }
-        idToClass = id2c;
-        classToId = c2id;
+        return new IdMapping(id2c, c2id);
     }
 
     /**
-     * Harvests the full class-level reverse graph from {@code getUseIn()}.
-     * Must be called after Phase-1 decompile so usage info is built and cheap to read.
-     * Call {@link #assignIds} first (build() does it internally if not yet assigned).
+     * Builds the deterministic id mapping from the given classes (must be sorted by full name)
+     * into a staging slot WITHOUT modifying any currently-published {@link Snapshot}. Used on
+     * the persistent-restore path so that loaded edge ids resolve against the current session's
+     * classes while concurrent readers continue seeing a consistent snapshot until atomic swap.
+     */
+    public static void assignIds(List<JavaClass> sortedClasses) {
+        pendingIds = buildIdMapping(sortedClasses);
+    }
+
+    /**
+     * Harvests the full class-level reverse graph from {@code getUseIn()} into a fresh
+     * {@link Snapshot} and publishes it atomically.
      *
      * @param sortedClasses classes sorted by full name (stable id order)
      */
     public static void build(List<JavaClass> sortedClasses) {
         long t0 = System.nanoTime();
-        assignIds(sortedClasses);
-        IdentityHashMap<JavaClass, Integer> c2id = classToId;
+        IdMapping ids = buildIdMapping(sortedClasses);
+        IdentityHashMap<JavaClass, Integer> c2id = ids.classToId;
         int n = sortedClasses.size();
         int[][] adj = new int[n][];
         long edges = 0;
@@ -127,27 +164,24 @@ public final class UsageGraphIndex {
             edges += adj[t].length;
         }
 
-        classToReferrers = adj;
-        classToCallees = transpose(adj, n);
-        edgeCount = edges;
-        ready = true;
+        int[][] callees = transpose(adj, n);
+        Snapshot next = new Snapshot(ids.idToClass, ids.classToId, adj, callees, edges);
+        pendingIds = ids;
+        snapshot = next;
         long ms = (System.nanoTime() - t0) / 1_000_000L;
         logger.info("[JAI] UsageGraphIndex built: {} classes, {} edges (+ transpose) in {} ms", n, edges, ms);
     }
 
     /** Returns the classes that reference {@code target}, or null if the index is not ready. */
     public static List<JavaClass> referrersOf(JavaClass target) {
-        if (!ready) return null;
-        IdentityHashMap<JavaClass, Integer> c2id = classToId;
-        int[][] adj = classToReferrers;
-        JavaClass[] id2c = idToClass;
-        if (c2id == null || adj == null || id2c == null) return null;
-        Integer tid = c2id.get(target);
+        Snapshot s = snapshot;
+        if (s == null) return null;
+        Integer tid = s.classToId.get(target);
         if (tid == null) return null;
-        int[] refs = adj[tid];
+        int[] refs = s.classToReferrers[tid];
         List<JavaClass> out = new ArrayList<>(refs.length);
         for (int sid : refs) {
-            if (sid >= 0 && sid < id2c.length && id2c[sid] != null) out.add(id2c[sid]);
+            if (sid >= 0 && sid < s.idToClass.length && s.idToClass[sid] != null) out.add(s.idToClass[sid]);
         }
         return out;
     }
@@ -162,7 +196,9 @@ public final class UsageGraphIndex {
      * @return layered result with per-depth class lists, or null if index not ready / unknown class
      */
     public static Map<String, Object> callersChain(JavaClass target, int maxDepth, int maxNodes) {
-        return chain(target, classToReferrers, maxDepth, maxNodes, "callers");
+        Snapshot s = snapshot;
+        if (s == null) return null;
+        return chain(s, target, s.classToReferrers, maxDepth, maxNodes, "callers");
     }
 
     /**
@@ -170,13 +206,14 @@ public final class UsageGraphIndex {
      * over the transposed graph — the data-flow-direction counterpart of {@link #callersChain}.
      */
     public static Map<String, Object> calleesChain(JavaClass target, int maxDepth, int maxNodes) {
-        return chain(target, classToCallees, maxDepth, maxNodes, "callees");
+        Snapshot s = snapshot;
+        if (s == null) return null;
+        return chain(s, target, s.classToCallees, maxDepth, maxNodes, "callees");
     }
 
-    private static Map<String, Object> chain(JavaClass target, int[][] adj, int maxDepth, int maxNodes, String direction) {
-        if (!ready) return null;
-        IdentityHashMap<JavaClass, Integer> c2id = classToId;
-        JavaClass[] id2c = idToClass;
+    private static Map<String, Object> chain(Snapshot snap, JavaClass target, int[][] adj, int maxDepth, int maxNodes, String direction) {
+        IdentityHashMap<JavaClass, Integer> c2id = snap.classToId;
+        JavaClass[] id2c = snap.idToClass;
         if (c2id == null || adj == null || id2c == null) return null;
         Integer start = c2id.get(target);
         if (start == null) return null;
@@ -235,16 +272,14 @@ public final class UsageGraphIndex {
 
     /** Returns the classes that {@code target} references ("what X calls"), or null if not ready. */
     public static List<JavaClass> calleesOf(JavaClass target) {
-        if (!ready) return null;
-        IdentityHashMap<JavaClass, Integer> c2id = classToId;
-        int[][] adj = classToCallees;
-        JavaClass[] id2c = idToClass;
-        if (c2id == null || adj == null || id2c == null) return null;
-        Integer tid = c2id.get(target);
+        Snapshot s = snapshot;
+        if (s == null) return null;
+        Integer tid = s.classToId.get(target);
         if (tid == null) return null;
-        List<JavaClass> out = new ArrayList<>(adj[tid].length);
-        for (int sid : adj[tid]) {
-            if (sid >= 0 && sid < id2c.length && id2c[sid] != null) out.add(id2c[sid]);
+        int[] callees = s.classToCallees[tid];
+        List<JavaClass> out = new ArrayList<>(callees.length);
+        for (int sid : callees) {
+            if (sid >= 0 && sid < s.idToClass.length && s.idToClass[sid] != null) out.add(s.idToClass[sid]);
         }
         return out;
     }
@@ -271,7 +306,22 @@ public final class UsageGraphIndex {
 
     /** Snapshot the raw adjacency for {@link UsageGraphStore#save}. */
     public static int[][] snapshotAdjacency() {
-        return classToReferrers;
+        Snapshot s = snapshot;
+        return s == null ? null : s.classToReferrers;
+    }
+
+    /**
+     * Restores edges from a persisted adjacency array using the given sorted class list, building
+     * a fresh {@link Snapshot} and publishing it atomically.
+     */
+    public static boolean bulkRestore(List<JavaClass> sortedClasses, int[][] adj) {
+        if (sortedClasses == null || adj == null || adj.length != sortedClasses.size()) {
+            logger.warn("[JAI] UsageGraphIndex restore rejected: size mismatch (adj={}, classes={})",
+                    adj == null ? -1 : adj.length, sortedClasses == null ? -1 : sortedClasses.size());
+            return false;
+        }
+        IdMapping ids = buildIdMapping(sortedClasses);
+        return publishRestoredSnapshot(ids, adj);
     }
 
     /**
@@ -279,29 +329,36 @@ public final class UsageGraphIndex {
      * with the same sorted class list first, and {@code adj.length} must equal the class count.
      */
     public static boolean bulkRestore(int[][] adj) {
-        JavaClass[] id2c = idToClass;
-        if (id2c == null || adj == null || adj.length != id2c.length) {
+        IdMapping ids = pendingIds;
+        if (ids == null) {
+            Snapshot existing = snapshot;
+            if (existing != null) {
+                ids = new IdMapping(existing.idToClass, existing.classToId);
+            }
+        }
+        if (ids == null || adj == null || adj.length != ids.idToClass.length) {
             logger.warn("[JAI] UsageGraphIndex restore rejected: id mapping not ready or size mismatch "
-                + "(adj={}, classes={})", adj == null ? -1 : adj.length, id2c == null ? -1 : id2c.length);
+                + "(adj={}, classes={})", adj == null ? -1 : adj.length, ids == null ? -1 : ids.idToClass.length);
             return false;
         }
+        return publishRestoredSnapshot(ids, adj);
+    }
+
+    private static boolean publishRestoredSnapshot(IdMapping ids, int[][] adj) {
         long edges = 0;
         for (int[] row : adj) edges += (row == null ? 0 : row.length);
-        classToReferrers = adj;
-        classToCallees = transpose(adj, id2c.length);
-        edgeCount = edges;
-        ready = true;
-        logger.info("[JAI] UsageGraphIndex restored: {} classes, {} edges (+ transpose, fast-path)", id2c.length, edges);
+        int[][] callees = transpose(adj, ids.idToClass.length);
+        Snapshot next = new Snapshot(ids.idToClass, ids.classToId, adj, callees, edges);
+        pendingIds = ids;
+        snapshot = next;
+        logger.info("[JAI] UsageGraphIndex restored: {} classes, {} edges (+ transpose, fast-path)",
+                ids.idToClass.length, edges);
         return true;
     }
 
     public static void clear() {
-        ready = false;
-        classToReferrers = null;
-        classToCallees = null;
-        classToId = null;
-        idToClass = null;
-        edgeCount = 0;
+        snapshot = null;
+        pendingIds = null;
     }
 
     /** Sort by RAW name — the basis used for stable, deobf-independent class ids. */
@@ -312,10 +369,11 @@ public final class UsageGraphIndex {
     }
 
     public static Map<String, Object> getStats() {
+        Snapshot s = snapshot;
         Map<String, Object> m = new java.util.HashMap<>();
-        m.put("ready", ready);
-        m.put("classes", classCount());
-        m.put("edges", edgeCount);
+        m.put("ready", s != null);
+        m.put("classes", s != null ? s.idToClass.length : classCount());
+        m.put("edges", s != null ? s.edgeCount : 0L);
         return m;
     }
 

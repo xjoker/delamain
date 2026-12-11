@@ -4,6 +4,8 @@ import com.zin.delamain.index.WarmupManager;
 import com.zin.delamain.utils.ManifestInfoService;
 
 import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +39,7 @@ public final class ApkIdentity {
 
         identity.put("loaded", true);
         identity.put("file_name", firstFileName(wrapper));
+        identity.put("input_paths", canonicalInputPaths(wrapper));
         identity.put("class_count", wrapper.getTotalClassCount());
         identity.put("input_hash", WarmupManager.getCurrentInputHash());
 
@@ -73,5 +76,22 @@ public final class ApkIdentity {
             return null;
         }
         return inputFiles.get(0).getName();
+    }
+
+    private static List<String> canonicalInputPaths(HeadlessJadxWrapper wrapper) {
+        List<File> inputFiles = wrapper.getInputFiles();
+        if (inputFiles == null || inputFiles.isEmpty()) {
+            return List.of();
+        }
+        List<String> paths = new ArrayList<>(inputFiles.size());
+        for (File f : inputFiles) {
+            if (f == null) continue;
+            try {
+                paths.add(f.getCanonicalPath());
+            } catch (IOException e) {
+                paths.add(f.getAbsolutePath());
+            }
+        }
+        return paths;
     }
 }

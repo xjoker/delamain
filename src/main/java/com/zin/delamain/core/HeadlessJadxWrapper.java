@@ -9,11 +9,19 @@ import jadx.core.dex.nodes.RootNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedInputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -48,6 +56,8 @@ public class HeadlessJadxWrapper {
     private volatile long reloadLockTimeoutMillis = resolveReloadLockTimeoutMillis();
     /** Quiesce callbacks run under the write lock, immediately before the old decompiler is closed. */
     private final List<Runnable> preCloseQuiesceHooks = new CopyOnWriteArrayList<>();
+    /** Cache-invalidation callbacks run under the write lock on reload, before the new APK becomes LOADED. */
+    private final List<Runnable> reloadInvalidationHooks = new CopyOnWriteArrayList<>();
 
     private static final long DEFAULT_RELOAD_LOCK_TIMEOUT_MILLIS = 60_000L;
 
@@ -104,17 +114,72 @@ public class HeadlessJadxWrapper {
     }
 
     /**
-     * Applies deobf settings to a JadxArgs. The generated-renames map is persisted in the
-     * output dir (a mounted volume) with READ_OR_SAVE so aliases stay stable across restarts.
+     * Computes a fast, deterministic 16-hex-char fingerprint for a set of input files (sorted
+     * canonical/absolute paths + sizes + first 64 KB of each readable file). Used to namespace
+     * per-APK files like {@code deobf-<hash>.jobf} and {@code renames-<hash>.json} so reloading
+     * a different APK in the same container never inherits the previous APK's aliases.
+     *
+     * @return 16-char lowercase hex hash, or {@code null} when {@code files} is null or empty.
      */
-    private static void applyDeobfConfig(JadxArgs args, File outputDir) {
+    public static String computeFastInputHash(List<File> files) {
+        if (files == null || files.isEmpty()) {
+            return null;
+        }
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            List<File> sorted = new ArrayList<>(files);
+            sorted.sort(Comparator.comparing(File::getAbsolutePath));
+            byte[] buf = new byte[65536];
+            for (File f : sorted) {
+                if (f == null) continue;
+                String pathStr;
+                try {
+                    pathStr = f.getCanonicalPath();
+                } catch (IOException e) {
+                    pathStr = f.getAbsolutePath();
+                }
+                md.update(pathStr.getBytes(StandardCharsets.UTF_8));
+                md.update((byte) 0);
+                md.update(Long.toString(f.length()).getBytes(StandardCharsets.UTF_8));
+                md.update((byte) 0);
+                if (f.isFile() && f.canRead()) {
+                    try (InputStream is = new BufferedInputStream(new FileInputStream(f))) {
+                        int n = is.read(buf);
+                        if (n > 0) {
+                            md.update(buf, 0, n);
+                        }
+                    } catch (IOException ignored) {
+                        // Best-effort prefix hash; constructor may receive a path validated later in load().
+                    }
+                }
+            }
+            byte[] digest = md.digest();
+            StringBuilder sb = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) {
+                sb.append(String.format("%02x", digest[i]));
+            }
+            return sb.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    /**
+     * Applies deobf settings to a JadxArgs. The generated-renames map is persisted in the
+     * output dir (a mounted volume) with READ_OR_SAVE, namespaced by the APK's fast input hash
+     * ({@code deobf-<hash>.jobf}) so reloading a different APK never inherits another APK's
+     * deobfuscation aliases while the same APK keeps stable aliases across restarts.
+     */
+    private static void applyDeobfConfig(JadxArgs args, File outputDir, List<File> inputFiles) {
         if (!DEOBF_ON) {
             return;
         }
         args.setDeobfuscationOn(true);
         args.setDeobfuscationMinLength(DEOBF_MIN_LENGTH);
         if (outputDir != null) {
-            args.setGeneratedRenamesMappingFile(new File(outputDir, DEOBF_MAP_FILENAME));
+            String fastHash = computeFastInputHash(inputFiles);
+            String mapFilename = (fastHash != null) ? ("deobf-" + fastHash + ".jobf") : DEOBF_MAP_FILENAME;
+            args.setGeneratedRenamesMappingFile(new File(outputDir, mapFilename));
             args.setGeneratedRenamesMappingFileMode(GeneratedRenamesMappingFileMode.READ_OR_SAVE);
         }
     }
@@ -133,7 +198,7 @@ public class HeadlessJadxWrapper {
         args.setInputFiles(this.inputFiles);
         args.setOutDir(outputDir);
         args.setThreadsCount(threads);
-        applyDeobfConfig(args, outputDir);
+        applyDeobfConfig(args, outputDir, this.inputFiles);
 
         this.jadx = new JadxDecompiler(args);
         logger.info("[JADX] Wrapper initialized with {} file(s), output={}, threads={}, deobf={}",
@@ -285,6 +350,28 @@ public class HeadlessJadxWrapper {
     public void addPreCloseQuiesceHook(Runnable hook) {
         if (hook != null) {
             preCloseQuiesceHooks.add(hook);
+        }
+    }
+
+    /**
+     * Registers a cache-invalidation callback to run under the reload write lock after a new APK
+     * has loaded and before {@link LoadState#LOADED} becomes visible to requests. Used by route
+     * caches (Smali, resources, xref tickets, rename storage) so reloading APK B never serves
+     * stale state from APK A.
+     */
+    public void addReloadInvalidationHook(Runnable hook) {
+        if (hook != null) {
+            reloadInvalidationHooks.add(hook);
+        }
+    }
+
+    private void runReloadInvalidationHooks() {
+        for (Runnable hook : reloadInvalidationHooks) {
+            try {
+                hook.run();
+            } catch (Exception e) {
+                logger.warn("[JADX] Reload invalidation hook failed: {}", e.getMessage());
+            }
         }
     }
 
@@ -448,6 +535,7 @@ public class HeadlessJadxWrapper {
             jadx.close();
             configureDecompiler(newInputFiles, outputDir, threads);
             int totalClasses = loadCurrentDecompiler(postLoadAction);
+            runReloadInvalidationHooks();
             markLoadSucceeded();
             logger.info("[JADX] Reload complete: {} classes", totalClasses);
         } catch (RuntimeException | Error reloadFailure) {
@@ -499,7 +587,7 @@ public class HeadlessJadxWrapper {
         args.setInputFiles(this.inputFiles);
         args.setOutDir(outputDir);
         args.setThreadsCount(threads);
-        applyDeobfConfig(args, outputDir);
+        applyDeobfConfig(args, outputDir, this.inputFiles);
 
         this.jadx = new JadxDecompiler(args);
     }

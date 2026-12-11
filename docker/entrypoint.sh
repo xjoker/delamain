@@ -92,6 +92,12 @@ fi
 # container dedicated to delamain). A low heap degrades gracefully rather than failing --
 # code-content search / precise xref may be skipped, see /warmup-status.
 # Detection failure must never block startup, so fall back to JAVA_OPTS as-is.
+# In backend-only sidecar mode there is no Python FastMCP gateway sharing container RAM,
+# so let the JVM claim a larger default slice of the container memory limit (75% vs 60%).
+if [ "${BACKEND_ONLY}" = "true" ]; then
+    DELAMAIN_HEAP_PERCENT="${DELAMAIN_HEAP_PERCENT:-75}"
+    export DELAMAIN_HEAP_PERCENT
+fi
 JAVA_OPTS_RESOLVED="$(cd /app/gateway && JAVA_OPTS="${JAVA_OPTS:-}" python3 -m src.heap_config)" \
     || JAVA_OPTS_RESOLVED="${JAVA_OPTS:-}"
 # Pin the SLF4J provider explicitly: jadx-all bundles logback alongside our slf4j-simple, so
@@ -99,10 +105,12 @@ JAVA_OPTS_RESOLVED="$(cd /app/gateway && JAVA_OPTS="${JAVA_OPTS:-}" python3 -m s
 # one non-deterministically -- meaning the log format and default level of the backend would
 # depend on classpath scan order. (The api/binding version mismatch that made the backend log
 # NOTHING at all is fixed in pom.xml; see PackagedLoggingBindingTest.)
+# Pass -XX:+ExitOnOutOfMemoryError so a heap-exhausted JVM exits immediately instead of staying
+# alive as an OOM zombie; Docker `restart: unless-stopped` then auto-recovers in <5s.
 if [ "${BACKEND_ONLY}" = "true" ]; then
     echo "Starting delamain in backend-only sidecar mode on ${JAVA_BIND_HOST}:${JAVA_PORT} (Python FastMCP gateway disabled)"
     # shellcheck disable=SC2086  # intentional word-splitting so multiple flags pass through
-    exec java ${JAVA_OPTS_RESOLVED} -Dslf4j.provider=org.slf4j.simple.SimpleServiceProvider \
+    exec java ${JAVA_OPTS_RESOLVED} -XX:+ExitOnOutOfMemoryError -Dslf4j.provider=org.slf4j.simple.SimpleServiceProvider \
         -cp "/app/delamain.jar:${JADX_JAR}" \
         com.zin.delamain.Main \
         --port "${JAVA_PORT}" \
@@ -113,7 +121,7 @@ if [ "${BACKEND_ONLY}" = "true" ]; then
 fi
 
 # shellcheck disable=SC2086  # intentional word-splitting so multiple flags pass through
-java ${JAVA_OPTS_RESOLVED} -Dslf4j.provider=org.slf4j.simple.SimpleServiceProvider \
+java ${JAVA_OPTS_RESOLVED} -XX:+ExitOnOutOfMemoryError -Dslf4j.provider=org.slf4j.simple.SimpleServiceProvider \
     -cp "/app/delamain.jar:${JADX_JAR}" \
     com.zin.delamain.Main \
     --port "${JAVA_PORT}" \

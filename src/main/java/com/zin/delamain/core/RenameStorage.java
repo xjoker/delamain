@@ -56,21 +56,73 @@ public class RenameStorage {
 
     private static final Logger logger = LoggerFactory.getLogger(RenameStorage.class);
 
-    private final Path storagePath;
+    private final Path dataDir;
+    private volatile Path storagePath;
+    private volatile String activeApkHash;
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
 
-    /** Live data; replaced atomically after each save. */
+    /** Live data; replaced atomically after each save or APK switch. */
     private volatile RenameData data;
 
     /**
-     * @param dataDir directory where {@code renames.json} is stored; created if absent
+     * @param dataDir directory where rename JSON files are stored; created if absent
      */
     public RenameStorage(Path dataDir) throws IOException {
+        this(dataDir, null);
+    }
+
+    /**
+     * @param dataDir directory where rename JSON files are stored; created if absent
+     * @param apkHash optional APK hash scoping storage to {@code renames-<apkHash>.json}
+     */
+    public RenameStorage(Path dataDir, String apkHash) throws IOException {
         Files.createDirectories(dataDir);
-        this.storagePath = dataDir.resolve("renames.json");
+        this.dataDir = dataDir;
+        this.activeApkHash = normalizeHash(apkHash);
+        this.storagePath = resolveStoragePath(this.dataDir, this.activeApkHash);
         this.data = loadFromDisk();
         logger.info("[RenameStorage] Loaded {} class / {} method / {} field rename(s) from {}",
                 data.classes.size(), data.methods.size(), data.fields.size(), storagePath);
+    }
+
+    /**
+     * Switches the active APK hash (e.g. on APK reload), loading the target APK's persisted
+     * renames (or a fresh empty map) so renames from APK A never bleed into APK B.
+     */
+    public synchronized void switchApkHash(String apkHash) {
+        String normalized = normalizeHash(apkHash);
+        Path nextPath = resolveStoragePath(dataDir, normalized);
+        if (Objects.equals(this.activeApkHash, normalized) && nextPath.equals(this.storagePath)) {
+            return;
+        }
+        this.activeApkHash = normalized;
+        this.storagePath = nextPath;
+        this.data = loadFromDisk();
+        logger.info("[RenameStorage] Switched to {} ({} class / {} method / {} field rename(s))",
+                storagePath.getFileName(), data.classes.size(), data.methods.size(), data.fields.size());
+    }
+
+    public String getActiveApkHash() {
+        return activeApkHash;
+    }
+
+    public Path getStoragePath() {
+        return storagePath;
+    }
+
+    private static String normalizeHash(String apkHash) {
+        if (apkHash == null) return null;
+        String trimmed = apkHash.trim();
+        if (trimmed.isEmpty()) return null;
+        // Guard against path traversal characters in a caller-supplied hash.
+        return trimmed.replaceAll("[^A-Za-z0-9._-]", "_");
+    }
+
+    private static Path resolveStoragePath(Path dataDir, String normalizedHash) {
+        String filename = (normalizedHash != null)
+                ? ("renames-" + normalizedHash + ".json")
+                : "renames.json";
+        return dataDir.resolve(filename);
     }
 
     // -------------------------------------------------------------------------
@@ -274,11 +326,12 @@ public class RenameStorage {
     }
 
     private void saveToDisk() throws IOException {
-        Path tmpPath = storagePath.resolveSibling("renames.json.tmp");
+        Path target = this.storagePath;
+        Path tmpPath = target.resolveSibling(target.getFileName().toString() + ".tmp");
         try (Writer w = Files.newBufferedWriter(tmpPath)) {
             gson.toJson(data, w);
         }
-        Files.move(tmpPath, storagePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        Files.move(tmpPath, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
 
     // -------------------------------------------------------------------------

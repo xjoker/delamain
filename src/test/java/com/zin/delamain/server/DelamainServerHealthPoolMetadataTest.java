@@ -9,6 +9,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.File;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.URI;
@@ -20,6 +21,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -42,6 +44,7 @@ class DelamainServerHealthPoolMetadataTest {
 
     @AfterEach
     void tearDown() {
+        DelamainServer.setOomDetectedForTest(false);
         if (server != null) {
             server.stop();
             server = null;
@@ -88,8 +91,60 @@ class DelamainServerHealthPoolMetadataTest {
         assertNull(body.get("apk_hash"));
         assertTrue(body.containsKey("package_name"), "/health must include package_name key");
         assertNull(body.get("package_name"));
+        assertEquals(List.of(), body.get("input_paths"));
         assertTrue(body.get("warmup_status") instanceof String, "/health must include warmup_status string");
         assertEquals(Boolean.FALSE, body.get("busy"));
+    }
+
+    @Test
+    void health_returns_503_when_oom_detected(@TempDir Path outputDir) throws Exception {
+        HeadlessJadxWrapper wrapper = new HeadlessJadxWrapper(Collections.emptyList(), outputDir.toFile(), 1);
+        int port = findFreePort();
+        server = new DelamainServer(wrapper, port, "127.0.0.1", new AuthConfig(null, false));
+        server.start();
+
+        DelamainServer.setOomDetectedForTest(true);
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/health"))
+                    .timeout(Duration.ofSeconds(10))
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            assertEquals(503, resp.statusCode(), "/health must return HTTP 503 when OOM is detected");
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> body = GSON.fromJson(resp.body(), Map.class);
+            assertEquals("oom_detected", body.get("status"));
+            assertEquals(Boolean.TRUE, body.get("oom_detected"));
+            assertEquals(Boolean.TRUE, body.get("restart_required"));
+        } finally {
+            DelamainServer.setOomDetectedForTest(false);
+        }
+    }
+
+    @Test
+    void health_exposes_canonical_input_paths_when_loaded(@TempDir Path outputDir) throws Exception {
+        File apk = new File("test-harness/real/UnCrackable-Level1.apk");
+        assertTrue(apk.exists(), "fixture missing: " + apk.getAbsolutePath());
+        HeadlessJadxWrapper wrapper = new HeadlessJadxWrapper(List.of(apk), outputDir.toFile(), 1);
+        wrapper.load();
+        int port = findFreePort();
+        server = new DelamainServer(wrapper, port, "127.0.0.1", new AuthConfig(null, false));
+        server.start();
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/health"))
+                    .timeout(Duration.ofSeconds(10))
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, resp.statusCode());
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> body = GSON.fromJson(resp.body(), Map.class);
+            assertEquals(List.of(apk.getCanonicalPath()), body.get("input_paths"));
+        } finally {
+            wrapper.close();
+        }
     }
 
     @Test

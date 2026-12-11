@@ -143,6 +143,26 @@ public final class TicketRegistry<T> {
         }
     }
 
+    /**
+     * Cancels all pending futures, clears expiry timers, and removes every ticket from this
+     * registry. Used on APK reload so tickets referencing a closed decompiler cannot be polled
+     * against a newly loaded APK.
+     */
+    public void clear() {
+        for (var mapEntry : registry.entrySet()) {
+            String ticket = mapEntry.getKey();
+            Entry<T> entry = mapEntry.getValue();
+            synchronized (entry) {
+                if (registry.remove(ticket, entry)) {
+                    if (!entry.future.isDone()) {
+                        entry.future.cancel(true);
+                    }
+                    cancelExpiry(entry);
+                }
+            }
+        }
+    }
+
     private void expire(String ticket, Entry<T> entry) {
         synchronized (entry) {
             if (registry.get(ticket) != entry) {

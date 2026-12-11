@@ -239,6 +239,7 @@ public class WarmupManager {
     public static void resetIdentityForReload() {
         currentInputHash = null;
         codeStore = null;
+        UsageGraphIndex.clear();
     }
 
     // -------------------------------------------------------------------------
@@ -513,12 +514,11 @@ public class WarmupManager {
             }
 
             CodeContentIndex.preAssignIds(sorted);
-            UsageGraphIndex.assignIds(sorted);
             UsePlacesIndex.assignIds(sorted);
 
             String newLineStr = wrapper.getArgs().getCodeNewLineStr();
 
-            boolean graphRestored = (hash != null) && tryRestoreUsageGraph(hash, sorted.size());
+            boolean graphRestored = (hash != null) && tryRestoreUsageGraph(hash, sorted);
             boolean codeReady = (codeStore != null) && codeStore.isComplete();
             // req4: even with the usage graph + CodeStore present for this input-hash, cross-check
             // the on-disk prebaked manifest's stored APK identity (package/version) against the
@@ -1158,11 +1158,11 @@ public class WarmupManager {
         return !String.valueOf(stored).equals(String.valueOf(current));
     }
 
-    /** Loads the usage graph from disk into {@link UsageGraphIndex} (ids already assigned). */
-    private static boolean tryRestoreUsageGraph(String hash, int classCount) {
+    /** Loads the usage graph from disk into {@link UsageGraphIndex} and publishes it atomically. */
+    private static boolean tryRestoreUsageGraph(String hash, List<JavaClass> sorted) {
         try {
-            int[][] loaded = usageGraphStore.tryLoad(hash, classCount);
-            return loaded != null && UsageGraphIndex.bulkRestore(loaded);
+            int[][] loaded = usageGraphStore.tryLoad(hash, sorted.size());
+            return loaded != null && UsageGraphIndex.bulkRestore(sorted, loaded);
         } catch (Exception e) {
             logger.warn("[JAI] Warmup: usage graph restore failed: {}", e.getMessage());
             return false;

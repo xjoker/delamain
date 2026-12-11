@@ -3,6 +3,7 @@ package com.zin.delamain.server.routes;
 import jadx.api.JadxArgs;
 import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
+import jadx.core.dex.instructions.args.ArgType;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -54,6 +55,35 @@ class GeneralRoutesNativeSurfaceTest {
                 .orElse(null);
         assertTrue(initMethod != null, "expected native method 'init' in MainActivity: " + natives);
         assertEquals("Java_sg_vantagepoint_uncrackable2_MainActivity_init", initMethod.get("jni_name_candidate"));
+        assertEquals("Java_sg_vantagepoint_uncrackable2_MainActivity_init", initMethod.get("jni_short_name"));
+        assertEquals("Java_sg_vantagepoint_uncrackable2_MainActivity_init__", initMethod.get("jni_long_name"));
+        assertEquals("()V", initMethod.get("jvm_descriptor"));
+        assertEquals("void", initMethod.get("return_type"));
+        assertEquals(Boolean.FALSE, initMethod.get("is_static"));
+
+        // Also check CodeCheck.bar([B)Z in UnCrackable-Level2.apk
+        Map<String, Object> barMethod = natives.stream()
+                .filter(m -> "sg.vantagepoint.uncrackable2.CodeCheck".equals(m.get("class_name"))
+                        && "bar".equals(m.get("method_name")))
+                .findFirst()
+                .orElse(null);
+        assertTrue(barMethod != null, "expected native method 'bar' in CodeCheck: " + natives);
+        assertEquals("([B)Z", barMethod.get("jvm_descriptor"));
+        assertEquals("boolean", barMethod.get("return_type"));
+        assertEquals("Java_sg_vantagepoint_uncrackable2_CodeCheck_bar___3B", barMethod.get("jni_long_name"));
+    }
+
+    @Test
+    void jniLongNameAndDescriptorsFollowJniSpec() {
+        assertEquals("I", GeneralRoutes.argTypeToJvmDescriptor(ArgType.INT));
+        assertEquals("Ljava/lang/String;", GeneralRoutes.argTypeToJvmDescriptor(ArgType.STRING));
+        assertEquals("[B", GeneralRoutes.argTypeToJvmDescriptor(ArgType.array(ArgType.BYTE)));
+        assertEquals("[[Ljava/lang/String;",
+                GeneralRoutes.argTypeToJvmDescriptor(ArgType.array(ArgType.array(ArgType.STRING))));
+
+        String longName = GeneralRoutes.jniLongName(
+                "com.example.Outer$Inner_1", "check_sig", "Ljava/lang/String;[B");
+        assertEquals("Java_com_example_Outer_00024Inner_11_check_1sig__Ljava_lang_String_2_3B", longName);
     }
 
     @Test

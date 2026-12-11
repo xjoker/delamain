@@ -275,6 +275,14 @@ public class XrefsRoutes {
     }
 
     private static final TicketRegistry<Map<String, Object>> XREF_TICKETS = new TicketRegistry<>(600);
+
+    /**
+     * Cancels and clears all async xref tickets. Registered as a reload invalidation hook on
+     * {@link HeadlessJadxWrapper} so tickets referencing a previous APK are never returned after reload.
+     */
+    public static void clearTickets() {
+        XREF_TICKETS.clear();
+    }
     private static final int XREF_CACHE_WAIT_TIMEOUT_SECONDS = 60;
     private static final int MAX_BATCH_SIZE = 10;
     private final ExecutorService xrefExecutor;

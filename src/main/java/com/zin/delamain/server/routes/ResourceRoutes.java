@@ -53,6 +53,58 @@ public class ResourceRoutes {
         this.paginationUtils = paginationUtils;
     }
 
+    /**
+     * Clears all per-APK resource caches (decoded resource content, expanded subfile name list,
+     * parsed strings.xml maps, and cached {@code resources.arsc} {@code ResourceStorage}).
+     * Registered as a reload invalidation hook on {@link HeadlessJadxWrapper}.
+     */
+    public void clearCaches() {
+        resourceContentCache.clear();
+        parsedStringsCache.clear();
+        synchronized (this) {
+            subFileNamesCache = null;
+            cachedResStorage = null;
+            resStorageLoadAttempted = false;
+        }
+    }
+
+    // Package-private test helpers for verifying reload invalidation.
+    void putResourceContentForTest(String key, String value) {
+        resourceContentCache.put(key, value);
+    }
+
+    String getResourceContentForTest(String key) {
+        return resourceContentCache.get(key);
+    }
+
+    void putParsedStringsForTest(String localePath, Map<String, String> strings) {
+        parsedStringsCache.put(localePath, strings);
+    }
+
+    boolean hasParsedStringsForTest(String localePath) {
+        return parsedStringsCache.containsKey(localePath);
+    }
+
+    void setSubFileNamesCacheForTest(List<String> names) {
+        synchronized (this) {
+            this.subFileNamesCache = names;
+        }
+    }
+
+    List<String> getSubFileNamesCacheForTest() {
+        return subFileNamesCache;
+    }
+
+    boolean isResStorageLoadAttemptedForTest() {
+        return resStorageLoadAttempted;
+    }
+
+    void setResStorageLoadAttemptedForTest(boolean attempted) {
+        synchronized (this) {
+            this.resStorageLoadAttempted = attempted;
+        }
+    }
+
     public void register(Javalin app, AuthConfig authConfig) {
         app.get("/manifest",                   this::handleManifest);
         app.get("/strings",                    this::handleStrings);
