@@ -14,7 +14,10 @@
 # Azul Zulu 25 JDK (Debian bookworm). Maven is downloaded as a binary so apt
 # does not pull a second (OpenJDK) JVM in as a `maven` package dependency.
 # ---------------------------------------------------------------------------
-FROM azul/zulu-openjdk-debian:25.0.3-jdk AS java-builder
+ARG JAVA_BUILDER_IMAGE=azul/zulu-openjdk-debian:25.0.3-jdk
+ARG JAVA_RUNTIME_IMAGE=azul/zulu-openjdk-debian:25.0.3-jre
+
+FROM ${JAVA_BUILDER_IMAGE} AS java-builder
 WORKDIR /build
 
 ARG MAVEN_VERSION=3.9.9
@@ -95,7 +98,7 @@ RUN set -eux; \
 # ---------------------------------------------------------------------------
 # Stage 3: runtime — Azul Zulu 25 JRE (Debian bookworm, glibc) + python3.11.
 # ---------------------------------------------------------------------------
-FROM azul/zulu-openjdk-debian:25.0.3-jre
+FROM ${JAVA_RUNTIME_IMAGE}
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends python3 && \
