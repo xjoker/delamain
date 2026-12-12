@@ -91,6 +91,70 @@ public class WarmupManager {
             try { shardBudgetMB = Math.max(1, Long.parseLong(raw.trim())); } catch (NumberFormatException ignored) {}
         }
         SHARD_BUDGET_BYTES = shardBudgetMB * 1024L * 1024L;
+
+        MAX_HEAP_RATIO = parseRatio(System.getenv("DELAMAIN_WARMUP_MAX_HEAP_RATIO"), 0.78);
+        WARMUP_TIMEOUT_MS = parsePositiveLong(System.getenv("DELAMAIN_WARMUP_TIMEOUT_SECONDS"), 120L) * 1000L;
+    }
+
+    /** Heap-usage ratio above which (after a GC attempt) warmup aborts. DELAMAIN_WARMUP_MAX_HEAP_RATIO, default 0.78. */
+    private static final double MAX_HEAP_RATIO;
+    /** Wall-time cap for one warmup's decompile phase. DELAMAIN_WARMUP_TIMEOUT_SECONDS, default 120; 0 = unlimited. */
+    private static final long WARMUP_TIMEOUT_MS;
+    /** Why the last warmup stopped early (heap pressure / timeout), or null. */
+    private static final AtomicReference<String> abortReason = new AtomicReference<>(null);
+
+    static double parseRatio(String raw, double def) {
+        if (raw == null || raw.isBlank()) return def;
+        try {
+            double v = Double.parseDouble(raw.trim());
+            return (v > 0.0 && v <= 1.0) ? v : def;
+        } catch (NumberFormatException e) { return def; }
+    }
+
+    static long parsePositiveLong(String raw, long def) {
+        if (raw == null || raw.isBlank()) return def;
+        try {
+            long v = Long.parseLong(raw.trim());
+            return v >= 0 ? v : def;
+        } catch (NumberFormatException e) { return def; }
+    }
+
+    static double heapUsageRatio() {
+        Runtime rt = Runtime.getRuntime();
+        long max = rt.maxMemory();
+        return max > 0 ? (double) (rt.totalMemory() - rt.freeMemory()) / max : 0.0;
+    }
+
+    /** Stop the warmup once, with one clear warning; cancel flag makes every phase/thread drain. */
+    private static void abortWarmup(String reason) {
+        if (abortReason.compareAndSet(null, reason)) {
+            logger.warn("[JAI] Warmup aborted: {}. Background warmup stopped to avoid OOM/GC thrash; "
+                + "searches fall back to on-demand decompile.", reason);
+            cancelRequested.set(true);
+        }
+    }
+
+    /** Returns true (and aborts the warmup) if the wall-time cap or heap ceiling is breached. */
+    private static boolean checkAbortConditions(long phaseStartMs) {
+        if (abortReason.get() != null) return true;
+        if (WARMUP_TIMEOUT_MS > 0 && System.currentTimeMillis() - phaseStartMs > WARMUP_TIMEOUT_MS) {
+            abortWarmup("per-package wall-time cap " + (WARMUP_TIMEOUT_MS / 1000)
+                + "s exceeded (DELAMAIN_WARMUP_TIMEOUT_SECONDS)");
+            return true;
+        }
+        if (heapUsageRatio() > MAX_HEAP_RATIO) {
+            // One GC attempt (throttled across workers) before giving up: usage may be garbage.
+            long now = System.currentTimeMillis();
+            long prev = lastGcCallMs.get();
+            if (now - prev >= 1000 && lastGcCallMs.compareAndSet(prev, now)) System.gc();
+            double r = heapUsageRatio();
+            if (r > MAX_HEAP_RATIO) {
+                abortWarmup(String.format("heap usage %.0f%% > %.0f%% (DELAMAIN_WARMUP_MAX_HEAP_RATIO)",
+                    r * 100, MAX_HEAP_RATIO * 100));
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -294,6 +358,7 @@ public class WarmupManager {
             startTime.set(System.currentTimeMillis());
             endTime.set(0);
             cancelRequested.set(false);
+            abortReason.set(null);
             running.set(true);
             phase.set("PHASE1_DECOMPILE");
             lastWrapper = wrapper;
@@ -329,6 +394,7 @@ public class WarmupManager {
      */
     public static Map<String, Object> getStatus() {
         int tot = total.get();
+        String abortWhy = abortReason.get();
         int proc = processed.get();
         int fail = failed.get();
         int skip = skipped.get();
@@ -346,6 +412,7 @@ public class WarmupManager {
         Map<String, Object> status = new java.util.LinkedHashMap<>();
         status.put("phase", ph);
         status.put("running", isRunning);
+        if (abortWhy != null) status.put("abort_reason", abortWhy);
         status.put("total", tot);
         status.put("processed", proc);
         status.put("failed", fail);
@@ -1202,6 +1269,7 @@ public class WarmupManager {
                     int pos;
                     while ((pos = indexPos.getAndIncrement()) < targets.size()) {
                         if (cancelRequested.get() || Thread.currentThread().isInterrupted()) break;
+                        if (checkAbortConditions(phaseStart)) break;
 
                         if (isHighMemoryPressure()) {
                             pressureHits.incrementAndGet();
