@@ -51,7 +51,24 @@ async def export_callgraph(
     return await get_from_jadx("export-callgraph", params, instance_id=instance_id)
 
 
-async def get_native_surface(instance_id: Optional[str] = None) -> dict:
+async def get_native_surface(
+    package: Optional[str] = None,
+    offset: int = 0,
+    limit: Optional[int] = None,
+    scan_libraries: bool = False,
+    instance_id: Optional[str] = None,
+) -> dict:
+    params: dict = {}
+    if package and package.strip():
+        params["package"] = package.strip()
+    if offset and offset > 0:
+        params["offset"] = str(offset)
+    if limit is not None and limit > 0:
+        params["limit"] = str(limit)
+    if scan_libraries:
+        params["scan_libraries"] = "true"
+    if params:
+        return await get_from_jadx("native-surface", params, instance_id=instance_id)
     return await get_from_jadx("native-surface", instance_id=instance_id)
 
 
@@ -139,23 +156,41 @@ def register_analysis_surface_tools(mcp):
 
     @mcp.tool()
     @with_busy_check
-    async def get_native_surface(instance_id: Optional[str] = None) -> dict:
-        """Aggregate a native/JNI reverse-engineering handoff worklist: every declared native
-        method (with a JNI mangled-name candidate) plus every System.loadLibrary/System.load
-        target found in the APK. Use this to build the Ghidra/unidbg worklist instead of
-        manually collecting native methods and library names class by class.
+    async def get_native_surface(
+        package: Optional[str] = None,
+        offset: int = 0,
+        limit: Optional[int] = None,
+        scan_libraries: bool = False,
+        instance_id: Optional[str] = None,
+    ) -> dict:
+        """Aggregate a native/JNI reverse-engineering handoff worklist: declared native
+        methods (with JNI mangled-name candidates) plus System.loadLibrary/System.load
+        targets found in the APK. Uses lightweight DEX metadata/bytecode inspection without
+        decompiling classes.
 
         jni_name_candidate is the short-form JNI symbol (Java_<class>_<method>) — an overloaded
         native may actually be exported under the long-form (signature-suffixed) symbol instead
         if the short form is ambiguous in the native library's export table.
 
         Args:
+            package: Optional package or class prefix filter (e.g. "com.example.crypto").
+            offset: Optional pagination offset into native_methods (default 0).
+            limit: Optional maximum number of native_methods to return (default 1000, max 10000).
+            scan_libraries: When True, run the lightweight DEX loadLibrary scan even before warmup.
             instance_id: Target JADX instance name.
         Returns:
             dict: {native_methods: [{class_name, raw_class_name, method_name, raw_method_name,
-            param_types_frida, jni_name_candidate}], native_method_count, loaded_libraries:
-            [{name, found_in_class}], loaded_library_count, note}
+            is_static, jvm_descriptor, return_type, param_types_frida, jni_name_candidate,
+            jni_short_name, jni_long_name}], native_method_count, total_native_methods,
+            offset, limit, has_more, truncated, loaded_libraries: [{name, found_in_class}],
+            loaded_library_count, libraries_status, note}
         """
-        return await _get_native_surface(instance_id=instance_id)
+        return await _get_native_surface(
+            package=package,
+            offset=offset,
+            limit=limit,
+            scan_libraries=scan_libraries,
+            instance_id=instance_id,
+        )
 
     logger.info("Analysis surface tools registered: get_attack_surface, export_callgraph, get_native_surface")

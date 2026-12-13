@@ -1,9 +1,11 @@
 package com.zin.delamain.server.routes;
 
+import com.zin.delamain.utils.JadxApiAdapter;
 import jadx.api.JadxArgs;
 import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
 import jadx.core.dex.instructions.args.ArgType;
+import jadx.core.dex.nodes.ProcessState;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -99,5 +101,112 @@ class GeneralRoutesNativeSurfaceTest {
         // a freshly-created '_' (from a dot) would be indistinguishable from an original one.
         String candidate = GeneralRoutes.jniNameCandidate("com.example.my_pkg.My_Class", "do_thing");
         assertEquals("Java_com_example_my_1pkg_My_1Class_do_1thing", candidate);
+    }
+
+    @Test
+    void nativeSurfaceDoesNotTriggerClassDecompilationOrSnapshotCacheGrowth() {
+        File apk = new File("test-harness/real/UnCrackable-Level2.apk");
+        JadxArgs args = new JadxArgs();
+        args.setInputFile(apk);
+        args.setSkipResources(true);
+        try (JadxDecompiler freshJadx = new JadxDecompiler(args)) {
+            freshJadx.load();
+            List<JavaClass> freshClasses = freshJadx.getClassesWithInners();
+            assertFalse(freshClasses.isEmpty());
+            java.util.IdentityHashMap<JavaClass, ProcessState> statesBefore = new java.util.IdentityHashMap<>();
+            int notLoadedBefore = 0;
+            for (JavaClass cls : freshClasses) {
+                ProcessState st = cls.getClassNode().getState();
+                statesBefore.put(cls, st);
+                if (st == ProcessState.NOT_LOADED) {
+                    notLoadedBefore++;
+                }
+            }
+            assertTrue(notLoadedBefore > 500,
+                    "expected real DEX classes to start NOT_LOADED before scan, got " + notLoadedBefore);
+
+            JadxApiAdapter.clearAllSnapshotCaches();
+            GeneralRoutes routes = new GeneralRoutes(null);
+            Map<String, Object> response = routes.buildNativeSurface(freshClasses, true);
+
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> natives = (List<Map<String, Object>>) response.get("native_methods");
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> libs = (List<Map<String, Object>>) response.get("loaded_libraries");
+            assertTrue(natives.size() >= 2, "expected native methods without decompiling: " + natives);
+            assertTrue(libs.stream().anyMatch(l -> "foo".equals(l.get("name"))),
+                    "expected System.loadLibrary(\"foo\") via DEX scan without decompiling: " + libs);
+
+            for (JavaClass cls : freshClasses) {
+                assertEquals(statesBefore.get(cls), cls.getClassNode().getState(),
+                        "native-surface must never trigger ClassNode.decompile(): " + cls.getFullName());
+            }
+            assertEquals(0, JadxApiAdapter.getSnapshotCacheStats().get("method_snapshot_classes"),
+                    "native-surface must not populate JadxApiAdapter methodSnapshotCache across all classes");
+        }
+    }
+
+    @Test
+    void supportsPackagePrefixFilteringAndTrailingDotNormalization() {
+        GeneralRoutes routes = new GeneralRoutes(null);
+        List<JavaClass> allClasses = jadx.getClassesWithInners();
+
+        // Scoped package query runs lightweight DEX loadLibrary scan even when warmupReady=false.
+        Map<String, Object> scoped = routes.buildNativeSurface(
+                allClasses, false, "sg.vantagepoint.uncrackable2.", 0, 100);
+        assertEquals("sg.vantagepoint.uncrackable2", scoped.get("package_filter"));
+        assertEquals("ready", scoped.get("libraries_status"));
+
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> natives = (List<Map<String, Object>>) scoped.get("native_methods");
+        assertTrue(natives.size() >= 2, "expected native methods in sg.vantagepoint.uncrackable2: " + natives);
+        assertTrue(natives.stream().allMatch(
+                m -> String.valueOf(m.get("class_name")).startsWith("sg.vantagepoint.uncrackable2.")));
+
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> libs = (List<Map<String, Object>>) scoped.get("loaded_libraries");
+        assertTrue(libs.stream().anyMatch(l -> "foo".equals(l.get("name"))),
+                "expected scoped DEX loadLibrary scan to find 'foo': " + libs);
+
+        // Partial segment prefix ("sg.vantage") must NOT match "sg.vantagepoint.*".
+        Map<String, Object> partial = routes.buildNativeSurface(allClasses, true, "sg.vantage", 0, 100);
+        assertEquals(0, partial.get("native_method_count"));
+        assertEquals(0, partial.get("loaded_library_count"));
+    }
+
+    @Test
+    void supportsOffsetAndLimitPagination() {
+        GeneralRoutes routes = new GeneralRoutes(null);
+        List<JavaClass> allClasses = jadx.getClassesWithInners();
+
+        Map<String, Object> page1 = routes.buildNativeSurface(
+                allClasses, false, "sg.vantagepoint.uncrackable2", 0, 1);
+        int total = (Integer) page1.get("total_native_methods");
+        assertTrue(total >= 2, "expected at least 2 native methods in test APK, got " + total);
+        assertEquals(1, page1.get("native_method_count"));
+        assertEquals(0, page1.get("offset"));
+        assertEquals(1, page1.get("limit"));
+        assertEquals(Boolean.TRUE, page1.get("has_more"));
+        assertEquals(Boolean.TRUE, page1.get("truncated"));
+        assertEquals(1, page1.get("next_offset"));
+
+        Map<String, Object> page2 = routes.buildNativeSurface(
+                allClasses, false, "sg.vantagepoint.uncrackable2", 1, 1);
+        assertEquals(1, page2.get("native_method_count"));
+        assertEquals(1, page2.get("offset"));
+        assertEquals(total, page2.get("total_native_methods"));
+
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> p1List = (List<Map<String, Object>>) page1.get("native_methods");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> p2List = (List<Map<String, Object>>) page2.get("native_methods");
+        assertFalse(p1List.get(0).get("jni_name_candidate").equals(p2List.get(0).get("jni_name_candidate")),
+                "page 1 and page 2 should return distinct native methods");
+
+        Map<String, Object> pastEnd = routes.buildNativeSurface(
+                allClasses, false, "sg.vantagepoint.uncrackable2", 999, 10);
+        assertEquals(0, pastEnd.get("native_method_count"));
+        assertEquals(Boolean.FALSE, pastEnd.get("has_more"));
+        assertEquals(total, pastEnd.get("total_native_methods"));
     }
 }

@@ -197,6 +197,22 @@ public final class JadxApiAdapter {
         return classNode != null && classNode.getState().isProcessComplete();
     }
 
+    /**
+     * Returns the raw JADX {@link MethodNode} list directly from {@link ClassNode#getMethods()}
+     * without calling {@link JavaClass#getMethods()} (which triggers {@code ClassNode.decompile()})
+     * and without populating {@link #methodSnapshotCache}. Safe for full-APK metadata scans
+     * across 200k+ classes.
+     */
+    @SuppressWarnings("JadxInternalApiUsage")
+    public static List<MethodNode> getDeclaredMethodNodes(JavaClass cls) {
+        ClassNode classNode = getInternalClassNode(cls);
+        if (classNode == null) {
+            return Collections.emptyList();
+        }
+        List<MethodNode> methods = classNode.getMethods();
+        return methods != null ? methods : Collections.emptyList();
+    }
+
     public static List<MethodInfoSnapshot> getDeclaredMethodInfos(JavaClass cls) {
         if (cls == null) {
             return Collections.emptyList();

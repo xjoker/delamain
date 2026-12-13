@@ -16,15 +16,19 @@ import com.zin.delamain.server.AuthConfig;
 import com.zin.delamain.utils.ClassCacheManager;
 import com.zin.delamain.utils.FridaTypeConverter;
 import com.zin.delamain.utils.JadxApiAdapter;
-import com.zin.delamain.utils.JadxSearchLock;
 
 import io.javalin.Javalin;
 import io.javalin.http.Context;
 
 import jadx.api.JavaClass;
-import jadx.api.JavaMethod;
+import jadx.api.plugins.input.data.ICodeReader;
+import jadx.api.plugins.input.data.IMethodRef;
+import jadx.api.plugins.input.insns.Opcode;
+import jadx.core.dex.info.AccessInfo;
+import jadx.core.dex.info.MethodInfo;
 import jadx.core.dex.instructions.args.ArgType;
 import jadx.core.dex.instructions.args.PrimitiveType;
+import jadx.core.dex.nodes.MethodNode;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,10 +38,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -194,18 +200,23 @@ public class GeneralRoutes {
     private static final Pattern LOAD_LIBRARY_LITERAL = Pattern.compile(
         "System\\.(?:loadLibrary|load)\\(\\s*\"([^\"]*)\"\\s*\\)");
 
+    static final int DEFAULT_NATIVE_METHODS_LIMIT = 1000;
+    static final int MAX_NATIVE_METHODS_LIMIT = 10000;
+    static final int MAX_LOADED_LIBRARIES = 2000;
+
     /**
-     * Immutable readiness snapshot for a single {@code /native-surface} request. Captured once
-     * before deciding whether to acquire {@link JadxSearchLock} and passed through to
-     * {@link #collectLoadedLibraries(Iterable, NativeSurfaceReadiness)} so a concurrent reload
-     * reset cannot send the lock-free path into unlocked {@code cls.getCode()} calls.
+     * Immutable readiness snapshot for a single {@code /native-surface} request.
+     * Both native method enumeration ({@link JadxApiAdapter#getDeclaredMethodNodes}) and
+     * {@code System.loadLibrary}/{@code System.load} extraction (shard/CodeStore or lightweight
+     * DEX bytecode inspection via {@link ICodeReader}) operate without triggering
+     * {@code ClassNode.decompile()} or {@code cls.getCode()}, so {@code /native-surface} never
+     * requires {@link JadxSearchLock} and cannot OOM by bulk-decompiling 200k+ classes.
      */
     record NativeSurfaceReadiness(
             boolean warmupReady,
             CodeStore codeStore,
             boolean codeStoreReady,
-            boolean shardReady,
-            boolean allowLiveDecompile) {
+            boolean shardReady) {
 
         static NativeSurfaceReadiness capture() {
             Object phaseObj = WarmupManager.getStatus().get("phase");
@@ -217,24 +228,18 @@ public class GeneralRoutes {
                     || "FAST_RESTORE".equals(phase)
                     || codeStoreReady
                     || shardReady;
-            // Lock-free path requires a complete CodeStore so cls.getCode() is never called
-            // without JadxSearchLock.
-            boolean allowLiveDecompile = warmupReady && !codeStoreReady;
-            return new NativeSurfaceReadiness(
-                    warmupReady, cs, codeStoreReady, shardReady, allowLiveDecompile);
+            return new NativeSurfaceReadiness(warmupReady, cs, codeStoreReady, shardReady);
         }
 
         static NativeSurfaceReadiness forWarmupReady(boolean warmupReady) {
             CodeStore cs = WarmupManager.codeStore();
             boolean codeStoreReady = cs != null && cs.isComplete();
             boolean shardReady = ContentShardIndex.isBuilt();
-            boolean allowLiveDecompile = warmupReady && !codeStoreReady;
-            return new NativeSurfaceReadiness(
-                    warmupReady, cs, codeStoreReady, shardReady, allowLiveDecompile);
+            return new NativeSurfaceReadiness(warmupReady, cs, codeStoreReady, shardReady);
         }
 
         boolean needsSearchLock() {
-            return allowLiveDecompile;
+            return false;
         }
     }
 
@@ -242,9 +247,11 @@ public class GeneralRoutes {
      * GET /native-surface
      *
      * <p>Aggregates a clean, self-contained worklist for handing native-code reverse engineering
-     * off to Ghidra/unidbg: every declared {@code native} method (with a JNI mangled-name
-     * candidate) plus every {@code System.loadLibrary}/{@code System.load} target found anywhere
-     * in the APK. No per-class manual triage needed to find "where do I even start in the .so".</p>
+     * off to Ghidra/unidbg: every declared {@code native} method (with JNI mangled-name
+     * candidates) plus {@code System.loadLibrary}/{@code System.load} targets found in the APK.
+     * Supports optional query parameters: {@code package} (package/class prefix filter),
+     * {@code offset} (default 0), {@code limit} (default 1000, max 10000), and
+     * {@code scan_libraries=true} (force lightweight DEX bytecode scan even before warmup).</p>
      */
     public void handleNativeSurface(Context ctx) {
         try {
@@ -253,29 +260,16 @@ public class GeneralRoutes {
                 return;
             }
 
-            NativeSurfaceReadiness readiness = NativeSurfaceReadiness.capture();
+            String packageFilter = normalizePackageFilter(ctx.queryParam("package"));
+            int offset = parseNonNegativeInt(ctx.queryParam("offset"), 0);
+            int limit = parsePositiveLimit(
+                ctx.queryParam("limit"), DEFAULT_NATIVE_METHODS_LIMIT, MAX_NATIVE_METHODS_LIMIT);
+            boolean forceLibraryScan = "true".equalsIgnoreCase(ctx.queryParam("scan_libraries"));
 
-            // Lock-free fast path: native method enumeration is pure metadata, and when
-            // CodeStore is complete (including during FAST_RESTORE), collectLoadedLibraries
-            // reads disk/mmap/in-memory cache without touching cls.getCode() or holding
-            // JadxSearchLock.
-            boolean needsSearchLock = readiness.needsSearchLock();
-            if (needsSearchLock && !JadxSearchLock.tryAcquire(5)) {
-                ctx.status(503).json(Map.of(
-                    "error", "Decompilation operation in progress",
-                    "retry_after", JadxSearchLock.RETRY_AFTER_SECONDS
-                ));
-                return;
-            }
-            Map<String, Object> response;
-            try {
-                List<JavaClass> allClasses = wrapper.getClassesWithInners();
-                response = buildNativeSurface(allClasses, readiness);
-            } finally {
-                if (needsSearchLock) {
-                    JadxSearchLock.release();
-                }
-            }
+            NativeSurfaceReadiness readiness = NativeSurfaceReadiness.capture();
+            List<JavaClass> allClasses = wrapper.getClassesWithInners();
+            Map<String, Object> response = buildNativeSurface(
+                allClasses, readiness, packageFilter, offset, limit, forceLibraryScan);
             ctx.json(response);
         } catch (Exception e) {
             logger.error("Error in native-surface: {}", e.getMessage(), e);
@@ -289,20 +283,77 @@ public class GeneralRoutes {
      * internally — so tests can exercise both the ready and not-ready paths deterministically
      * without needing to drive real warmup state (mirrors {@link #buildXrefReadiness()} above).
      *
-     * <p>When {@code warmupReady} is {@code false}, the (potentially expensive) loadLibrary scan
-     * is skipped entirely and {@code libraries_status="requires_warmup"} is returned instead —
-     * never an unbounded cold {@code getCode()} scan over the whole APK.</p>
+     * <p>When {@code warmupReady} is {@code false} and no {@code package} filter is specified,
+     * the whole-APK loadLibrary scan is skipped and {@code libraries_status="requires_warmup"} is
+     * returned. Native method enumeration inspects raw DEX metadata ({@code ClassNode.getMethods()})
+     * without triggering {@code ClassNode.decompile()} and is always fast.</p>
      */
     public Map<String, Object> buildNativeSurface(List<JavaClass> allClasses, boolean warmupReady) {
-        return buildNativeSurface(allClasses, NativeSurfaceReadiness.forWarmupReady(warmupReady));
+        return buildNativeSurface(
+            allClasses,
+            NativeSurfaceReadiness.forWarmupReady(warmupReady),
+            null,
+            0,
+            DEFAULT_NATIVE_METHODS_LIMIT,
+            false);
+    }
+
+    public Map<String, Object> buildNativeSurface(
+            List<JavaClass> allClasses,
+            boolean warmupReady,
+            String packageFilter,
+            int offset,
+            int limit) {
+        return buildNativeSurface(
+            allClasses,
+            NativeSurfaceReadiness.forWarmupReady(warmupReady),
+            normalizePackageFilter(packageFilter),
+            Math.max(0, offset),
+            clampLimit(limit),
+            false);
     }
 
     Map<String, Object> buildNativeSurface(List<JavaClass> allClasses, NativeSurfaceReadiness readiness) {
-        List<Map<String, Object>> nativeMethods = collectNativeMethods(allClasses);
+        return buildNativeSurface(allClasses, readiness, null, 0, DEFAULT_NATIVE_METHODS_LIMIT, false);
+    }
+
+    Map<String, Object> buildNativeSurface(
+            List<JavaClass> allClasses,
+            NativeSurfaceReadiness readiness,
+            String packageFilter,
+            int offset,
+            int limit,
+            boolean forceLibraryScan) {
+        String normalizedPackage = normalizePackageFilter(packageFilter);
+        int effectiveOffset = Math.max(0, offset);
+        int effectiveLimit = clampLimit(limit);
+
+        List<Map<String, Object>> allNativeMethods = collectNativeMethods(allClasses, normalizedPackage);
+        int totalNativeMethods = allNativeMethods.size();
+        List<Map<String, Object>> pagedNativeMethods;
+        if (effectiveOffset >= totalNativeMethods) {
+            pagedNativeMethods = List.of();
+        } else {
+            int end = Math.min(effectiveOffset + effectiveLimit, totalNativeMethods);
+            pagedNativeMethods = new ArrayList<>(allNativeMethods.subList(effectiveOffset, end));
+        }
+        boolean hasMore = effectiveOffset + pagedNativeMethods.size() < totalNativeMethods;
+
+        boolean runLibraryScan = readiness.warmupReady()
+            || forceLibraryScan
+            || normalizedPackage != null;
         List<Map<String, Object>> loadedLibraries;
         String librariesStatus;
-        if (readiness.warmupReady()) {
-            loadedLibraries = collectLoadedLibraries(allClasses, readiness);
+        boolean loadedLibrariesTruncated = false;
+        if (runLibraryScan) {
+            List<Map<String, Object>> rawLibs = collectLoadedLibraries(
+                allClasses, readiness, normalizedPackage, MAX_LOADED_LIBRARIES + 1);
+            if (rawLibs.size() > MAX_LOADED_LIBRARIES) {
+                loadedLibraries = new ArrayList<>(rawLibs.subList(0, MAX_LOADED_LIBRARIES));
+                loadedLibrariesTruncated = true;
+            } else {
+                loadedLibraries = rawLibs;
+            }
             librariesStatus = "ready";
         } else {
             loadedLibraries = List.of();
@@ -310,16 +361,30 @@ public class GeneralRoutes {
         }
 
         Map<String, Object> response = new LinkedHashMap<>();
-        response.put("native_methods", nativeMethods);
-        response.put("native_method_count", nativeMethods.size());
+        response.put("native_methods", pagedNativeMethods);
+        response.put("native_method_count", pagedNativeMethods.size());
+        response.put("total_native_methods", totalNativeMethods);
+        response.put("offset", effectiveOffset);
+        response.put("limit", effectiveLimit);
+        response.put("has_more", hasMore);
+        response.put("truncated", hasMore);
+        if (hasMore) {
+            response.put("next_offset", effectiveOffset + pagedNativeMethods.size());
+        }
+        if (normalizedPackage != null) {
+            response.put("package_filter", normalizedPackage);
+        }
         response.put("loaded_libraries", loadedLibraries);
         response.put("loaded_library_count", loadedLibraries.size());
+        if (loadedLibrariesTruncated) {
+            response.put("loaded_libraries_truncated", true);
+        }
         response.put("libraries_status", librariesStatus);
-        if (!readiness.warmupReady()) {
-            response.put("libraries_hint", "Warmup has not completed yet, so the loadLibrary/.so scan "
-                + "was skipped to avoid an unbounded cold decompile of every class. native_methods "
-                + "above is unaffected (metadata-only, always fast). Call warm_cache (or wait for "
-                + "warmup to finish) and retry to get loaded_libraries.");
+        if (!runLibraryScan) {
+            response.put("libraries_hint", "Warmup has not completed yet, so the whole-APK loadLibrary/.so "
+                + "scan was skipped. native_methods above is unaffected (metadata-only, always fast). "
+                + "Pass ?package=<prefix> for an instant scoped scan, ?scan_libraries=true for a "
+                + "lightweight DEX bytecode scan, or wait for warmup to finish.");
         }
         response.put("note", "Worklist for native/JNI reverse-engineering handoff (Ghidra/unidbg). "
             + "jni_name_candidate is the short-form JNI symbol (Java_<class>_<method>); an "
@@ -330,45 +395,83 @@ public class GeneralRoutes {
     }
 
     /**
-     * Enumerates every declared {@code native} method across {@code classes}, with Frida-style
-     * parameter types, full JVM descriptor, return type, static flag, and both short-form and
-     * long-form JNI mangled-name candidates ({@link #jniNameCandidate}, {@link #jniLongName}).
+     * Enumerates every declared {@code native} method across {@code classes} using JADX low-level
+     * DEX metadata ({@code ClassNode.getMethods()} -> {@code MethodNode}) WITHOUT calling
+     * {@code JavaClass.getMethods()} or triggering {@code ClassNode.decompile()}.
      */
     static List<Map<String, Object>> collectNativeMethods(Iterable<JavaClass> classes) {
+        return collectNativeMethods(classes, null);
+    }
+
+    static List<Map<String, Object>> collectNativeMethods(Iterable<JavaClass> classes, String packageFilter) {
+        String normalizedPackage = normalizePackageFilter(packageFilter);
         List<Map<String, Object>> result = new ArrayList<>();
+        if (classes == null) {
+            return result;
+        }
         for (JavaClass cls : classes) {
-            List<JavaMethod> methods;
+            if (cls == null) {
+                continue;
+            }
+            if (normalizedPackage != null && !matchesPackageFilter(cls, normalizedPackage)) {
+                continue;
+            }
+            List<MethodNode> methods;
             try {
-                methods = cls.getMethods();
+                methods = JadxApiAdapter.getDeclaredMethodNodes(cls);
             } catch (Exception e) {
                 continue;
             }
-            for (JavaMethod method : methods) {
-                if (method.getAccessFlags() == null || !method.getAccessFlags().isNative()) {
+            if (methods.isEmpty()) {
+                continue;
+            }
+            String classFullName = null;
+            String rawClassName = null;
+            for (MethodNode method : methods) {
+                if (method == null) {
                     continue;
                 }
-                String rawClassName = JadxApiAdapter.getClassRawName(cls);
-                String rawMethodName = JadxApiAdapter.getMethodRawName(method);
-                boolean isStatic = method.getAccessFlags().isStatic();
+                AccessInfo accessFlags = method.getAccessFlags();
+                if (accessFlags == null || !accessFlags.isNative()) {
+                    continue;
+                }
+                if (classFullName == null) {
+                    classFullName = cls.getFullName();
+                    rawClassName = JadxApiAdapter.getClassRawName(cls);
+                }
+                MethodInfo methodInfo = method.getMethodInfo();
+                String rawMethodName = (methodInfo != null && methodInfo.getName() != null)
+                    ? methodInfo.getName()
+                    : method.getName();
+                String alias = method.getAlias();
+                String methodName = (alias != null && !alias.isEmpty()) ? alias : rawMethodName;
+                boolean isStatic = accessFlags.isStatic();
 
                 List<String> paramTypesFrida = new ArrayList<>();
                 StringBuilder paramDescriptors = new StringBuilder();
                 try {
-                    for (ArgType argType : method.getArguments()) {
-                        paramTypesFrida.add(FridaTypeConverter.toFridaType(argType));
-                        paramDescriptors.append(argTypeToJvmDescriptor(argType));
+                    List<ArgType> argTypes = methodInfo != null
+                        ? methodInfo.getArgumentsTypes()
+                        : method.getArgTypes();
+                    if (argTypes != null) {
+                        for (ArgType argType : argTypes) {
+                            paramTypesFrida.add(FridaTypeConverter.toFridaType(argType));
+                            paramDescriptors.append(argTypeToJvmDescriptor(argType));
+                        }
                     }
                 } catch (Exception e) {
                     logger.debug("Failed to resolve native method args for {}.{}: {}",
-                        cls.getFullName(), method.getName(), e.getMessage());
+                        classFullName, methodName, e.getMessage());
                 }
 
                 ArgType retArgType = null;
                 try {
-                    retArgType = method.getReturnType();
+                    retArgType = methodInfo != null
+                        ? methodInfo.getReturnType()
+                        : method.getReturnType();
                 } catch (Exception e) {
                     logger.debug("Failed to resolve native return type for {}.{}: {}",
-                        cls.getFullName(), method.getName(), e.getMessage());
+                        classFullName, methodName, e.getMessage());
                 }
                 String returnType = FridaTypeConverter.toFridaType(retArgType);
                 String jvmDescriptor = "(" + paramDescriptors + ")" + argTypeToJvmDescriptor(retArgType);
@@ -376,9 +479,9 @@ public class GeneralRoutes {
                 String jniLong = jniLongName(rawClassName, rawMethodName, paramDescriptors.toString());
 
                 Map<String, Object> entry = new LinkedHashMap<>();
-                entry.put("class_name", cls.getFullName());
+                entry.put("class_name", classFullName);
                 entry.put("raw_class_name", rawClassName);
-                entry.put("method_name", method.getName());
+                entry.put("method_name", methodName);
                 entry.put("raw_method_name", rawMethodName);
                 entry.put("is_static", isStatic);
                 entry.put("jvm_descriptor", jvmDescriptor);
@@ -394,103 +497,330 @@ public class GeneralRoutes {
     }
 
     /**
-     * Finds every {@code System.loadLibrary(String)}/{@code System.load(String)} call anywhere
-     * in {@code classes} and returns the loaded library-name literal(s) plus the class each was
-     * found in.
+     * Finds {@code System.loadLibrary(String)}/{@code System.load(String)} calls across
+     * {@code classes} and returns the loaded library-name literal(s) plus the declaring class.
      *
-     * <p>When {@link ContentShardIndex} is built and/or {@link WarmupManager#codeStore()} is
-     * complete (including during {@code FAST_RESTORE}), scans candidates lock-free via the shard
-     * trigram index and disk-backed {@link CodeStore} instead of calling {@code cls.getCode()}
-     * across 200k+ classes.</p>
+     * <p>Never calls {@code cls.getCode()} or triggers {@code ClassNode.decompile()}. Uses
+     * {@link ContentShardIndex} + disk-backed {@link CodeStore} / in-memory cache when available,
+     * and falls back to lightweight raw DEX bytecode scanning via {@link ICodeReader}.</p>
      */
     static List<Map<String, Object>> collectLoadedLibraries(Iterable<JavaClass> classes) {
-        return collectLoadedLibraries(classes, NativeSurfaceReadiness.forWarmupReady(true));
+        return collectLoadedLibraries(
+            classes, NativeSurfaceReadiness.forWarmupReady(true), null, MAX_LOADED_LIBRARIES);
     }
 
     static List<Map<String, Object>> collectLoadedLibraries(
             Iterable<JavaClass> classes, NativeSurfaceReadiness readiness) {
-        List<Map<String, Object>> result = new ArrayList<>();
-        LinkedHashSet<String> seen = new LinkedHashSet<>();
-        CodeStore cs = readiness.codeStore();
-        boolean allowLiveDecompile = readiness.allowLiveDecompile();
+        return collectLoadedLibraries(classes, readiness, null, MAX_LOADED_LIBRARIES);
+    }
 
-        if (readiness.shardReady()) {
+    static List<Map<String, Object>> collectLoadedLibraries(
+            Iterable<JavaClass> classes,
+            NativeSurfaceReadiness readiness,
+            String packageFilter,
+            int maxResults) {
+        List<Map<String, Object>> result = new ArrayList<>();
+        if (classes == null || maxResults <= 0) {
+            return result;
+        }
+        String normalizedPackage = normalizePackageFilter(packageFilter);
+        LinkedHashSet<String> seen = new LinkedHashSet<>();
+        CodeStore cs = readiness != null ? readiness.codeStore() : null;
+        Set<Integer> matchedLoadMethodIds = new HashSet<>();
+        Set<Integer> rejectedMethodIds = new HashSet<>();
+
+        if (readiness != null && readiness.shardReady()) {
             TermLookupResult lookup = ContentShardIndex.candidatesForTerm("System.load");
             // 1. Scan trigram-matched candidate classes from shards.
             lookup.candidates.forEach((org.roaringbitmap.IntConsumer) id -> {
+                if (result.size() >= maxResults) return;
                 JavaClass cls = CodeContentIndex.resolveClass(id);
                 if (cls == null) return;
-                String code = readCodeForLibraryScan(cls, cs, allowLiveDecompile);
-                extractLoadedLibrariesFromCode(cls, code, seen, result);
+                if (normalizedPackage != null && !matchesPackageFilter(cls, normalizedPackage)) return;
+                scanClassForLoadedLibraries(cls, cs, matchedLoadMethodIds, rejectedMethodIds, seen, result, maxResults);
             });
+            if (result.size() >= maxResults) {
+                return result;
+            }
             // 2. Scan only classes not covered/excluded by shards (soundness guard, usually 0).
             for (JavaClass cls : classes) {
+                if (result.size() >= maxResults) break;
+                if (cls == null) continue;
+                if (normalizedPackage != null && !matchesPackageFilter(cls, normalizedPackage)) continue;
                 int id = CodeContentIndex.idOf(cls);
                 if (id >= 0 && (lookup.isCovered(id) || ContentShardIndex.isExcluded(id))) {
                     continue;
                 }
-                String code = readCodeForLibraryScan(cls, cs, allowLiveDecompile);
-                extractLoadedLibrariesFromCode(cls, code, seen, result);
+                scanClassForLoadedLibraries(cls, cs, matchedLoadMethodIds, rejectedMethodIds, seen, result, maxResults);
             }
             return result;
         }
 
-        if (readiness.codeStoreReady()) {
-            // Lock-free scan from in-memory cache + disk-backed CodeStore (no cls.getCode()).
-            for (JavaClass cls : classes) {
-                String code = readCodeForLibraryScan(cls, cs, false);
-                extractLoadedLibrariesFromCode(cls, code, seen, result);
-            }
-            return result;
-        }
-
-        // Legacy / test fallback when neither ContentShardIndex nor CodeStore is populated.
-        if (allowLiveDecompile) {
-            for (JavaClass cls : classes) {
-                String code = readCodeForLibraryScan(cls, cs, true);
-                extractLoadedLibrariesFromCode(cls, code, seen, result);
-            }
+        // Lock-free, zero-decompile scan: read cached/CodeStore code when available,
+        // otherwise inspect raw DEX bytecode instructions via MethodNode.getCodeReader().
+        for (JavaClass cls : classes) {
+            if (result.size() >= maxResults) break;
+            if (cls == null) continue;
+            if (normalizedPackage != null && !matchesPackageFilter(cls, normalizedPackage)) continue;
+            scanClassForLoadedLibraries(cls, cs, matchedLoadMethodIds, rejectedMethodIds, seen, result, maxResults);
         }
         return result;
     }
 
-    private static String readCodeForLibraryScan(JavaClass cls, CodeStore cs, boolean allowLiveDecompile) {
+    private static void scanClassForLoadedLibraries(
+            JavaClass cls,
+            CodeStore cs,
+            Set<Integer> matchedLoadMethodIds,
+            Set<Integer> rejectedMethodIds,
+            LinkedHashSet<String> seen,
+            List<Map<String, Object>> result,
+            int maxResults) {
+        String code = readCachedCodeForLibraryScan(cls, cs);
+        if (code != null) {
+            extractLoadedLibrariesFromCode(cls, code, seen, result, maxResults);
+        } else {
+            extractLoadedLibrariesFromDex(cls, matchedLoadMethodIds, rejectedMethodIds, seen, result, maxResults);
+        }
+    }
+
+    private static String readCachedCodeForLibraryScan(JavaClass cls, CodeStore cs) {
         String code = ClassCacheManager.getCachedCode(cls.getFullName());
         if (code != null) {
             return code;
         }
         if (cs != null) {
-            code = cs.get(JadxApiAdapter.getClassRawName(cls));
-            if (code != null) {
-                return code;
-            }
+            return cs.get(JadxApiAdapter.getClassRawName(cls));
         }
-        if (!allowLiveDecompile) {
-            return null;
-        }
+        return null;
+    }
+
+    /**
+     * Lightweight two-pass DEX bytecode scan for {@code System.loadLibrary("...")} and
+     * {@code System.load("...")}. Pass 1 checks only {@code INVOKE_STATIC}/{@code INVOKE_STATIC_RANGE}
+     * with 1 argument and memoizes method ref IDs, allocating zero strings for non-matching methods.
+     * Pass 2 runs only on methods that actually invoke {@code System.loadLibrary}/{@code System.load}
+     * to track register string constants and extract the literal argument. Never decompiles.
+     */
+    private static void extractLoadedLibrariesFromDex(
+            JavaClass cls,
+            Set<Integer> matchedLoadMethodIds,
+            Set<Integer> rejectedMethodIds,
+            LinkedHashSet<String> seen,
+            List<Map<String, Object>> result,
+            int maxResults) {
+        List<MethodNode> methods;
         try {
-            return cls.getCode();
+            methods = JadxApiAdapter.getDeclaredMethodNodes(cls);
         } catch (Exception e) {
-            logger.debug("Failed to decompile {} while scanning for loadLibrary: {}", cls.getFullName(), e.getMessage());
-            return null;
+            return;
+        }
+        for (MethodNode method : methods) {
+            if (result.size() >= maxResults) {
+                return;
+            }
+            if (method == null || method.isNoCode()) {
+                continue;
+            }
+            ICodeReader codeReader = method.getCodeReader();
+            if (codeReader == null) {
+                continue;
+            }
+            try {
+                boolean[] hasLoadCall = {false};
+                codeReader.copy().visitInstructions(insn -> {
+                    if (hasLoadCall[0]) {
+                        return;
+                    }
+                    Opcode op = insn.getOpcode();
+                    if (op != Opcode.INVOKE_STATIC && op != Opcode.INVOKE_STATIC_RANGE) {
+                        return;
+                    }
+                    insn.decode();
+                    if (insn.getRegsCount() != 1) {
+                        return;
+                    }
+                    if (isSystemLoadMethod(insn.getIndexAsMethod(), matchedLoadMethodIds, rejectedMethodIds)) {
+                        hasLoadCall[0] = true;
+                    }
+                });
+                if (!hasLoadCall[0]) {
+                    continue;
+                }
+
+                Map<Integer, String> regStrings = new HashMap<>();
+                String classFullName = cls.getFullName();
+                codeReader.copy().visitInstructions(insn -> {
+                    if (result.size() >= maxResults) {
+                        return;
+                    }
+                    Opcode op = insn.getOpcode();
+                    if (op == Opcode.CONST_STRING) {
+                        insn.decode();
+                        String literal = insn.getIndexAsString();
+                        if (literal != null) {
+                            regStrings.put(insn.getReg(0), literal);
+                        }
+                    } else if (op == Opcode.MOVE || op == Opcode.MOVE_OBJECT) {
+                        insn.decode();
+                        if (insn.getRegsCount() >= 2) {
+                            String moved = regStrings.get(insn.getReg(1));
+                            if (moved != null) {
+                                regStrings.put(insn.getReg(0), moved);
+                            } else {
+                                regStrings.remove(insn.getReg(0));
+                            }
+                        }
+                    } else if (op == Opcode.CONST || op == Opcode.CONST_WIDE || op == Opcode.CONST_CLASS
+                            || op == Opcode.MOVE_RESULT || op == Opcode.MOVE_EXCEPTION
+                            || op == Opcode.SGET || op == Opcode.IGET || op == Opcode.AGET_OBJECT
+                            || op == Opcode.NEW_INSTANCE) {
+                        insn.decode();
+                        if (insn.getRegsCount() >= 1) {
+                            regStrings.remove(insn.getReg(0));
+                        }
+                    } else if (op == Opcode.INVOKE_STATIC || op == Opcode.INVOKE_STATIC_RANGE) {
+                        insn.decode();
+                        if (insn.getRegsCount() != 1) {
+                            return;
+                        }
+                        if (isSystemLoadMethod(insn.getIndexAsMethod(), matchedLoadMethodIds, rejectedMethodIds)) {
+                            String libName = regStrings.get(insn.getReg(0));
+                            if (libName != null && !libName.isEmpty()) {
+                                addLoadedLibraryEntry(classFullName, libName, seen, result, maxResults);
+                            }
+                        }
+                    }
+                });
+            } catch (Exception e) {
+                logger.debug("Failed DEX loadLibrary scan for {}.{}: {}",
+                    cls.getFullName(), method.getName(), e.getMessage());
+            }
         }
     }
 
+    private static boolean isSystemLoadMethod(
+            IMethodRef mref, Set<Integer> matchedLoadMethodIds, Set<Integer> rejectedMethodIds) {
+        if (mref == null) {
+            return false;
+        }
+        int uniqId = mref.getUniqId();
+        if (uniqId > 0) {
+            if (matchedLoadMethodIds.contains(uniqId)) {
+                return true;
+            }
+            if (rejectedMethodIds.contains(uniqId)) {
+                return false;
+            }
+        }
+        mref.load();
+        String owner = mref.getParentClassType();
+        String name = mref.getName();
+        boolean matched = ("Ljava/lang/System;".equals(owner) || "java/lang/System".equals(owner))
+            && ("loadLibrary".equals(name) || "load".equals(name));
+        if (uniqId > 0) {
+            if (matched) {
+                matchedLoadMethodIds.add(uniqId);
+            } else {
+                rejectedMethodIds.add(uniqId);
+            }
+        }
+        return matched;
+    }
+
     private static void extractLoadedLibrariesFromCode(
-            JavaClass cls, String code, LinkedHashSet<String> seen, List<Map<String, Object>> result) {
+            JavaClass cls,
+            String code,
+            LinkedHashSet<String> seen,
+            List<Map<String, Object>> result,
+            int maxResults) {
         if (code == null || !code.contains("System.load")) return;
         Matcher matcher = LOAD_LIBRARY_LITERAL.matcher(code);
-        while (matcher.find()) {
+        String classFullName = cls.getFullName();
+        while (matcher.find() && result.size() < maxResults) {
             String libName = matcher.group(1);
             if (libName.isEmpty()) continue;
-            String dedupeKey = libName + "@" + cls.getFullName();
-            if (!seen.add(dedupeKey)) continue;
-
-            Map<String, Object> entry = new LinkedHashMap<>();
-            entry.put("name", libName);
-            entry.put("found_in_class", cls.getFullName());
-            result.add(entry);
+            addLoadedLibraryEntry(classFullName, libName, seen, result, maxResults);
         }
+    }
+
+    private static void addLoadedLibraryEntry(
+            String classFullName,
+            String libName,
+            LinkedHashSet<String> seen,
+            List<Map<String, Object>> result,
+            int maxResults) {
+        if (result.size() >= maxResults || libName == null || libName.isEmpty()) {
+            return;
+        }
+        String dedupeKey = libName + "@" + classFullName;
+        if (!seen.add(dedupeKey)) {
+            return;
+        }
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("name", libName);
+        entry.put("found_in_class", classFullName);
+        result.add(entry);
+    }
+
+    static String normalizePackageFilter(String packageFilter) {
+        if (packageFilter == null) {
+            return null;
+        }
+        String trimmed = packageFilter.trim();
+        while (trimmed.endsWith(".")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    static boolean matchesPackageFilter(JavaClass cls, String normalizedPackage) {
+        if (normalizedPackage == null || normalizedPackage.isEmpty()) {
+            return true;
+        }
+        if (cls == null) {
+            return false;
+        }
+        String fullName = cls.getFullName();
+        if (fullName != null
+                && (fullName.equals(normalizedPackage) || fullName.startsWith(normalizedPackage + "."))) {
+            return true;
+        }
+        String rawName = JadxApiAdapter.getClassRawName(cls);
+        return rawName != null
+            && (rawName.equals(normalizedPackage) || rawName.startsWith(normalizedPackage + "."));
+    }
+
+    private static int parseNonNegativeInt(String raw, int defaultValue) {
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            return Math.max(0, Integer.parseInt(raw.trim()));
+        } catch (NumberFormatException e) {
+            return defaultValue;
+        }
+    }
+
+    private static int parsePositiveLimit(String raw, int defaultValue, int maxValue) {
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.trim());
+            if (parsed <= 0) {
+                return defaultValue;
+            }
+            return Math.min(parsed, maxValue);
+        } catch (NumberFormatException e) {
+            return defaultValue;
+        }
+    }
+
+    private static int clampLimit(int limit) {
+        if (limit <= 0) {
+            return DEFAULT_NATIVE_METHODS_LIMIT;
+        }
+        return Math.min(limit, MAX_NATIVE_METHODS_LIMIT);
     }
 
     /**
