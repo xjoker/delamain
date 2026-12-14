@@ -10,6 +10,8 @@ import com.zin.delamain.utils.AppVersion;
 import com.zin.delamain.utils.ClassCacheManager;
 
 import jadx.api.JavaClass;
+import jadx.core.dex.nodes.ClassNode;
+import jadx.core.dex.nodes.ProcessState;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -560,7 +562,11 @@ public class WarmupManager {
                 phase.set("ENGINE_INIT");
                 long t0 = System.currentTimeMillis();
                 try {
-                    sorted.get(0).getCode();
+                    JavaClass initTarget = sorted.stream()
+                        .filter(c -> !isInnerClass(c))
+                        .findFirst()
+                        .orElse(sorted.get(0));
+                    initTarget.getCode();
                     engineInitDone.set(true);
                     logger.info("[JAI] JADX engine init paid up-front in {}ms (one-time first-decompile cost)",
                             System.currentTimeMillis() - t0);
@@ -781,7 +787,11 @@ public class WarmupManager {
      * referrers it does not own and must give the heap back (see XrefsRoutes.attachSnippets).
      */
     public static void recycle(JavaClass cls) {
-        try { cls.unload(); } catch (Exception ignored) {}
+        try {
+            cls.unload();
+            //noinspection JadxInternalApiUsage
+            markUnloadedRecursive(cls.getClassNode());
+        } catch (Exception ignored) {}
         try { ClassCacheManager.evictCodeCacheEntry(cls); } catch (Exception ignored) {}
     }
 
@@ -1058,9 +1068,11 @@ public class WarmupManager {
                         if (code != null && !code.isEmpty()) {
                             builder.addClass(i, code.toLowerCase()); // addClass routes <3-char source to excluded
                             covered++;
-                        } else if (code != null && cls.isInner()) {
-                            // CodeStore hit but empty source AND inner class: soundly excludable,
-                            // see the "Empty inner classes" contract above.
+                        } else if (isInnerClass(cls) && (code != null || isTopParentInCodeStore(cs, cls))) {
+                            // Inner class: source is inlined into its top-level class, so Phase-1
+                            // skips decompiling it directly (P1-3). Soundly excludable when either
+                            // a legacy empty CodeStore entry exists or its top-level parent is
+                            // persisted in CodeStore (see "Empty inner classes" contract above).
                             builder.markExcluded(i);
                         }
                         // else: CodeStore miss (library/unpersisted) or non-inner empty source —
@@ -1237,6 +1249,95 @@ public class WarmupManager {
     }
 
     /**
+     * Filters Phase-1 decompile targets down to top-level classes only (package-private for testing).
+     *
+     * <p>JADX generates every inner class inline when its enclosing top-level class runs
+     * {@code getCode()}. Including non-top-level inner classes in the parallel Phase-1 worklist
+     * causes a worker to call {@code inner.getCode()} (returning empty) and then
+     * {@code inner.unload()} concurrently with the top-level class's {@code ClassGen.addInnerClass},
+     * clearing method arg registers mid-codegen and throwing
+     * {@code JadxRuntimeException: Method arg registers not loaded ... class status: PROCESS_COMPLETE}.</p>
+     */
+    static List<JavaClass> filterTopLevelTargets(List<JavaClass> targets) {
+        if (targets == null || targets.isEmpty()) return List.of();
+        List<JavaClass> topLevel = new ArrayList<>(targets.size());
+        for (JavaClass cls : targets) {
+            if (cls != null && !isInnerClass(cls)) {
+                topLevel.add(cls);
+            }
+        }
+        return topLevel;
+    }
+
+    /** True when {@code cls} is a non-top-level inner class in JADX. */
+    @SuppressWarnings("JadxInternalApiUsage")
+    static boolean isInnerClass(JavaClass cls) {
+        if (cls == null) return false;
+        if (cls.isInner()) return true;
+        ClassNode node = cls.getClassNode();
+        return node != null && node.isInner();
+    }
+
+    /**
+     * Recursively marks {@code node} and all nested inner classes as
+     * {@link ProcessState#GENERATED_AND_UNLOADED} after {@link JavaClass#unload()}
+     * (package-private for testing).
+     *
+     * <p>{@code cls.unload()} recursively clears method registers and IR across inner classes via
+     * {@code ClassNode.deepUnload()}, so setting {@code GENERATED_AND_UNLOADED} only on the
+     * top-level {@code ClassNode} leaves inner classes in an inconsistent state (e.g.
+     * {@code PROCESS_COMPLETE} with cleared registers), causing
+     * {@code Method arg registers not loaded} failures on subsequent code generation.</p>
+     */
+    static void markUnloadedRecursive(ClassNode node) {
+        if (node == null) return;
+        markUnloadedRecursive(node, new java.util.IdentityHashMap<>());
+    }
+
+    private static void markUnloadedRecursive(
+            ClassNode node, java.util.IdentityHashMap<ClassNode, Boolean> visited) {
+        if (node == null || visited.put(node, Boolean.TRUE) != null) return;
+        node.setState(ProcessState.GENERATED_AND_UNLOADED);
+        List<ClassNode> inners = node.getInnerClasses();
+        if (inners != null && !inners.isEmpty()) {
+            for (ClassNode inner : inners) {
+                markUnloadedRecursive(inner, visited);
+            }
+        }
+    }
+
+    /**
+     * True when {@code cls}'s enclosing top-level class is persisted in {@code cs}, proving
+     * {@code cls}'s inlined source is covered even though Phase-1 skips decompiling inner classes
+     * directly.
+     */
+    @SuppressWarnings("JadxInternalApiUsage")
+    private static boolean isTopParentInCodeStore(CodeStore cs, JavaClass cls) {
+        if (cs == null || cls == null) return false;
+        try {
+            JavaClass top = cls.getTopParentClass();
+            if (top != null && top != cls && cs.contains(top.getRawName())) {
+                return true;
+            }
+        } catch (Exception ignored) {
+            // fall through to ClassNode check
+        }
+        try {
+            ClassNode node = cls.getClassNode();
+            if (node != null) {
+                ClassNode topNode = node.getTopParentClass();
+                if (topNode != null && topNode != node) {
+                    String rawName = topNode.getRawName();
+                    return rawName != null && cs.contains(rawName);
+                }
+            }
+        } catch (Exception ignored) {
+            // best-effort
+        }
+        return false;
+    }
+
+    /**
      * Phase 1: parallel decompile without JadxSearchLock.
      *
      * JADX handles per-class concurrency internally (each ClassNode has its own lock),
@@ -1245,7 +1346,13 @@ public class WarmupManager {
      */
     private static void runPhase1(List<JavaClass> targets) {
         long phaseStart = System.currentTimeMillis();
-        int workers = Math.min(effectiveDecompileWorkers, Math.max(1, targets.size()));
+        List<JavaClass> topLevelTargets = filterTopLevelTargets(targets);
+        int skippedInners = targets.size() - topLevelTargets.size();
+        if (skippedInners > 0) {
+            logger.info("[JAI] Warmup phase-1: {} top-level targets ({} inner classes skipped; generated inline)",
+                topLevelTargets.size(), skippedInners);
+        }
+        int workers = Math.min(effectiveDecompileWorkers, Math.max(1, topLevelTargets.size()));
         AtomicInteger indexPos = new AtomicInteger(0);
         AtomicInteger decompiled = new AtomicInteger(0);
 
@@ -1267,7 +1374,7 @@ public class WarmupManager {
             pool.submit(() -> {
                 try {
                     int pos;
-                    while ((pos = indexPos.getAndIncrement()) < targets.size()) {
+                    while ((pos = indexPos.getAndIncrement()) < topLevelTargets.size()) {
                         if (cancelRequested.get() || Thread.currentThread().isInterrupted()) break;
                         if (checkAbortConditions(phaseStart)) break;
 
@@ -1294,7 +1401,7 @@ public class WarmupManager {
                             pressureSleepMs.addAndGet(System.currentTimeMillis() - ps);
                         }
 
-                        JavaClass cls = targets.get(pos);
+                        JavaClass cls = topLevelTargets.get(pos);
                         try {
                             String code = cls.getCode();
                             // Write-through to the persistent code store so a restart (or an
@@ -1310,15 +1417,15 @@ public class WarmupManager {
                             // Phase-1 completes. Phase-2 reads from the disk-backed CodeStore, so
                             // unloading here is safe — the code is already persisted.
                             cls.unload();
-                            // Reset ProcessState to GENERATED_AND_UNLOADED so later callers (Phase-4
-                            // harvest, live smali/xref requests) can re-decompile from bytecode if
-                            // needed. cls.unload() clears data but leaves state as PROCESS_COMPLETE,
-                            // which blocks re-decompilation: JADX sees "already done" but finds empty
-                            // data, causing Method-registers-not-loaded errors in Phase-4.
+                            // Reset ProcessState to GENERATED_AND_UNLOADED recursively (top-level +
+                            // all nested inner classes) so later callers (Phase-4 harvest, live
+                            // smali/xref requests) can re-decompile cleanly from bytecode.
+                            // cls.unload() clears data recursively, so resetting only the top-level
+                            // ClassNode leaves inner classes with inconsistent state and causes
+                            // Method-arg-registers-not-loaded errors inside ClassGen.addInnerClass.
                             try {
                                 //noinspection JadxInternalApiUsage
-                                cls.getClassNode().setState(
-                                    jadx.core.dex.nodes.ProcessState.GENERATED_AND_UNLOADED);
+                                markUnloadedRecursive(cls.getClassNode());
                             } catch (Exception ignored) {
                                 // best-effort; unload above already freed the bulk of memory
                             }
@@ -1347,9 +1454,13 @@ public class WarmupManager {
             pool.shutdownNow();
         }
 
+        if (skippedInners > 0 && !cancelRequested.get()) {
+            processed.addAndGet(skippedInners);
+        }
+
         long phaseMs = System.currentTimeMillis() - phaseStart;
-        logger.info("[JAI] Warmup phase-1 done: {} decompiled, {} failed, {} workers in {}ms",
-            decompiled.get(), failed.get(), workers, phaseMs);
+        logger.info("[JAI] Warmup phase-1 done: {} decompiled ({} inner skipped), {} failed, {} workers in {}ms",
+            decompiled.get(), skippedInners, failed.get(), workers, phaseMs);
 
         // M2 probe report. Workers stall in parallel, so the per-worker stall share — not the raw
         // sum — estimates how much of the phase wall-clock the safety net ate: a value near 100%
