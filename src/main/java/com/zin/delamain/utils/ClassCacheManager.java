@@ -204,19 +204,159 @@ public class ClassCacheManager {
             return null;
         }
 
-        JavaClass directMatch = classMap.get(className);
+        Map<String, JavaClass> rawMap = rawNameCache.get();
+        JavaClass directMatch = lookupDirect(classMap, rawMap, className);
         if (directMatch != null) {
             return directMatch;
         }
 
-        Map<String, JavaClass> rawMap = rawNameCache.get();
-        if (rawMap != null) {
-            JavaClass rawMatch = rawMap.get(className);
-            if (rawMatch != null) {
-                return rawMatch;
+        // Support JVM '$' inner-class notation combined with deobfuscated outer/inner aliases
+        // (e.g. "pkg.C1234a$b", "pkg.C1234a$InnerAlias", "pkg.a$InnerAlias",
+        // "pkg.C1234a$$ExternalSyntheticLambda0", or multi-level "pkg.C1234a$b$1").
+        int firstDollar = className.indexOf('$');
+        if (firstDollar > 0) {
+            JavaClass dotMatch = classMap.get(className.replace('$', '.'));
+            if (dotMatch != null) {
+                return dotMatch;
+            }
+            for (int idx = firstDollar; idx > 0 && idx < className.length(); idx = className.indexOf('$', idx + 1)) {
+                String prefix = className.substring(0, idx);
+                String suffixWithDollar = className.substring(idx);
+                JavaClass outer = lookupDirectOrDot(classMap, rawMap, prefix);
+                if (outer == null) {
+                    continue;
+                }
+                String outerRaw = JadxApiAdapter.getClassRawName(outer);
+                if (outerRaw != null && !outerRaw.isEmpty() && rawMap != null) {
+                    JavaClass rawHit = rawMap.get(outerRaw + suffixWithDollar);
+                    if (rawHit != null) {
+                        return rawHit;
+                    }
+                }
+                String outerFull = outer.getFullName();
+                if (outerFull != null && !outerFull.isEmpty()) {
+                    JavaClass aliasHit = classMap.get(outerFull + suffixWithDollar.replace('$', '.'));
+                    if (aliasHit != null) {
+                        return aliasHit;
+                    }
+                }
+                if (suffixWithDollar.length() > 1) {
+                    JavaClass walked = resolveInnerChain(outer, suffixWithDollar.substring(1), classMap, rawMap);
+                    if (walked != null) {
+                        return walked;
+                    }
+                }
+            }
+            return null;
+        }
+
+        // Also support dot-separated deobfuscated outer + raw inner (e.g. "pkg.C1234a.b" where
+        // inner 'b' was deobfuscated to "pkg.C1234a.C1235b" while raw name is "pkg.a$b").
+        int lastDot = className.lastIndexOf('.');
+        if (lastDot > 0 && lastDot < className.length() - 1) {
+            String outerName = className.substring(0, lastDot);
+            String innerSeg = className.substring(lastDot + 1);
+            JavaClass outer = lookupDirect(classMap, rawMap, outerName);
+            if (outer != null) {
+                JavaClass inner = resolveSingleInner(outer, innerSeg, classMap, rawMap);
+                if (inner != null) {
+                    return inner;
+                }
             }
         }
 
+        return null;
+    }
+
+    private static JavaClass lookupDirect(Map<String, JavaClass> classMap,
+                                          Map<String, JavaClass> rawMap,
+                                          String name) {
+        JavaClass directMatch = classMap.get(name);
+        if (directMatch != null) {
+            return directMatch;
+        }
+        if (rawMap != null) {
+            return rawMap.get(name);
+        }
+        return null;
+    }
+
+    private static JavaClass lookupDirectOrDot(Map<String, JavaClass> classMap,
+                                               Map<String, JavaClass> rawMap,
+                                               String name) {
+        JavaClass hit = lookupDirect(classMap, rawMap, name);
+        if (hit != null) {
+            return hit;
+        }
+        if (name.indexOf('$') >= 0) {
+            return classMap.get(name.replace('$', '.'));
+        }
+        return null;
+    }
+
+    private static JavaClass resolveInnerChain(JavaClass outer, String dollarChain,
+                                               Map<String, JavaClass> classMap,
+                                               Map<String, JavaClass> rawMap) {
+        JavaClass current = outer;
+        int start = 0;
+        while (start < dollarChain.length()) {
+            int nextDollar = dollarChain.indexOf('$', start);
+            String seg = nextDollar >= 0 ? dollarChain.substring(start, nextDollar) : dollarChain.substring(start);
+            start = nextDollar >= 0 ? nextDollar + 1 : dollarChain.length();
+            if (seg.isEmpty()) {
+                return null;
+            }
+            JavaClass next = resolveSingleInner(current, seg, classMap, rawMap);
+            if (next == null) {
+                return null;
+            }
+            current = next;
+        }
+        return current != outer ? current : null;
+    }
+
+    private static JavaClass resolveSingleInner(JavaClass outer, String seg,
+                                                Map<String, JavaClass> classMap,
+                                                Map<String, JavaClass> rawMap) {
+        if (outer == null || seg == null || seg.isEmpty()) {
+            return null;
+        }
+        String outerFull = outer.getFullName();
+        if (outerFull != null && !outerFull.isEmpty()) {
+            JavaClass aliasHit = classMap.get(outerFull + "." + seg);
+            if (aliasHit != null) {
+                return aliasHit;
+            }
+        }
+        String outerRaw = JadxApiAdapter.getClassRawName(outer);
+        if (outerRaw != null && !outerRaw.isEmpty() && rawMap != null) {
+            JavaClass rawHit = rawMap.get(outerRaw + "$" + seg);
+            if (rawHit != null) {
+                return rawHit;
+            }
+        }
+        try {
+            List<JavaClass> inners = outer.getInnerClasses();
+            if (inners != null) {
+                String dollarSuffix = "$" + seg;
+                for (JavaClass inner : inners) {
+                    if (inner == null) continue;
+                    if (seg.equals(inner.getName())) {
+                        return inner;
+                    }
+                    String innerRawSimple = JadxApiAdapter.getClassRawSimpleName(inner);
+                    if (seg.equals(innerRawSimple)) {
+                        return inner;
+                    }
+                    String innerRawFull = JadxApiAdapter.getClassRawName(inner);
+                    if (innerRawFull != null && innerRawFull.endsWith(dollarSuffix)) {
+                        return inner;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // best-effort fallback when inner list is unavailable
+        }
         return null;
     }
 

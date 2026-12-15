@@ -964,12 +964,26 @@ public class SearchRoutes {
      * shape (change the query). Kept caller-agnostic so both the content-only refusal and the
      * mixed-search partial result use identical wording.
      */
-    private static String contentScanSkippedHint(int corpusSize, Set<SearchLocation> locations,
-                                                 MatchMode matchMode) {
-        Map<String, Object> status = WarmupManager.getStatus();
-        String phase = String.valueOf(status.get("phase"));
-        Object eta = status.get("eta_seconds");
-        boolean warming = !"DONE".equals(phase) && !"IDLE".equals(phase);
+    static String contentScanSkippedHint(int corpusSize, Set<SearchLocation> locations,
+                                         MatchMode matchMode) {
+        return contentScanSkippedHint(corpusSize, locations, matchMode, WarmupManager.getStatus());
+    }
+
+    static String contentScanSkippedHint(int corpusSize, Set<SearchLocation> locations,
+                                         MatchMode matchMode, Map<String, Object> status) {
+        String phase = status != null && status.get("phase") != null
+            ? String.valueOf(status.get("phase")) : "IDLE";
+        Object eta = status != null ? status.get("eta_seconds") : null;
+        Object abortReason = status != null ? status.get("abort_reason") : null;
+        boolean running = status != null && Boolean.TRUE.equals(status.get("running"));
+        boolean shardOrTrigramBuilding = WarmupManager.isShardBuildRunning()
+            || WarmupManager.isTrigramBuildRunning();
+        boolean terminalStopped = "CANCELLED".equals(phase)
+            || "ERROR".equals(phase)
+            || "PARTIAL".equals(phase);
+        boolean activelyWarming = !terminalStopped
+            && ((running && !"DONE".equals(phase) && !"IDLE".equals(phase))
+                || shardOrTrigramBuilding);
 
         String why;
         if (matchMode == MatchMode.REGEX) {
@@ -978,18 +992,23 @@ public class SearchRoutes {
         } else if (!locations.contains(SearchLocation.CODE)) {
             why = "A COMMENT-only search cannot use the content index, so it would have to read "
                 + "all " + corpusSize + " classes.";
-        } else if (warming) {
+        } else if (activelyWarming) {
             why = "The code-content index is still building (warmup phase " + phase
                 + (eta != null ? ", eta ~" + eta + "s" : "") + "), so this search would have to "
                 + "read all " + corpusSize + " classes.";
+        } else if (terminalStopped) {
+            why = "Warmup stopped in phase " + phase
+                + (abortReason != null ? " (" + abortReason + ")" : "")
+                + " without building the code-content index (shard index not built), so this "
+                + "search would have to read all " + corpusSize + " classes.";
         } else {
             why = "No code-content index is available (shard index not built), so this search "
                 + "would have to read all " + corpusSize + " classes.";
         }
-        String action = warming
+        String action = activelyWarming
             ? " Retry once get_index_stats / warmup status reports capabilities.code_search=ready."
             : " Use search_in=class, search_in=method or search_in=field (index-free and fast), or "
-              + "use a plain substring term once the index is built.";
+              + "narrow your package scope / inspect a specific class directly.";
         return why + " That exceeds the " + SEARCH_TIMEOUT_SECONDS
             + "s search limit, so the content scan was skipped instead of timing out." + action;
     }
@@ -1008,6 +1027,7 @@ public class SearchRoutes {
             MatchMode matchMode,
             long startTimeMs) {
         long elapsedMs = Math.max(0L, System.currentTimeMillis() - startTimeMs);
+        Map<String, Object> warmupStatus = WarmupManager.getStatus();
         Map<String, Object> searchInfo = new HashMap<>();
         searchInfo.put("total_found", 0);
         searchInfo.put("total_classes", allClasses.size());
@@ -1022,7 +1042,10 @@ public class SearchRoutes {
         searchInfo.put("shard_covered_pruned", 0);
         searchInfo.put("content_scan_skipped", true);
         searchInfo.put("partial_results", true);
-        searchInfo.put("hint", contentScanSkippedHint(filteredClasses.size(), searchLocations, matchMode));
+        searchInfo.put("warmup_phase", warmupStatus.get("phase"));
+        searchInfo.put("warmup_running", warmupStatus.get("running"));
+        searchInfo.put("hint", contentScanSkippedHint(
+            filteredClasses.size(), searchLocations, matchMode, warmupStatus));
 
         CodeSearchCoordinator.SearchResult result = new CodeSearchCoordinator.SearchResult(
             new ArrayList<>(), searchInfo, matchMode.name().toLowerCase());

@@ -67,8 +67,10 @@ public class WarmupManager {
     private static final int DECOMPILE_WORKERS_OVERRIDE;
     // Phase-2 index worker count — configurable via DELAMAIN_WARMUP_INDEX_WORKERS
     private static final int INDEX_WORKERS;
-    // Effective decompile workers for the current warmup, resolved once class count is known.
-    private static volatile int effectiveDecompileWorkers = 8;
+    // Phase-1 decompile is serialized to 1 worker to protect JADX's mutable ClassNode state.
+    private static volatile int effectiveDecompileWorkers = 1;
+    // Auto-sized worker budget used by safe disk-backed / non-mutating background phases (e.g. Phase-4 CodeStore harvest).
+    private static volatile int effectiveHarvestWorkers = 1;
 
     /** Per-window flush budget for the mmap shard builder; DELAMAIN_SHARD_BUDGET_MB overrides (default 128MB). */
     private static final long SHARD_BUDGET_BYTES;
@@ -99,12 +101,24 @@ public class WarmupManager {
         WARMUP_TIMEOUT_MS = parsePositiveLong(System.getenv("DELAMAIN_WARMUP_TIMEOUT_SECONDS"), 120L) * 1000L;
     }
 
-    /** Heap-usage ratio above which (after a GC attempt) warmup aborts. DELAMAIN_WARMUP_MAX_HEAP_RATIO, default 0.78. */
+    /** Heap-usage ratio above which (after a GC attempt) warmup stops Phase-1. DELAMAIN_WARMUP_MAX_HEAP_RATIO, default 0.78. */
     private static final double MAX_HEAP_RATIO;
     /** Wall-time cap for one warmup's decompile phase. DELAMAIN_WARMUP_TIMEOUT_SECONDS, default 120; 0 = unlimited. */
     private static final long WARMUP_TIMEOUT_MS;
-    /** Why the last warmup stopped early (heap pressure / timeout), or null. */
+    /** Mutable active timeout (package-private override for deterministic unit tests). */
+    private static volatile long warmupTimeoutMs = WARMUP_TIMEOUT_MS;
+    /** Why the last warmup stopped Phase-1 early (heap pressure / timeout), or null. */
     private static final AtomicReference<String> abortReason = new AtomicReference<>(null);
+    /** True when Phase-1 stopped due to wall-time cap or heap ceiling (non-cancellation partial completion). */
+    private static final AtomicBoolean phase1BudgetStopped = new AtomicBoolean(false);
+
+    static void setWarmupTimeoutMsForTest(long timeoutMs) {
+        warmupTimeoutMs = Math.max(0L, timeoutMs);
+    }
+
+    static void resetWarmupTimeoutMsForTest() {
+        warmupTimeoutMs = WARMUP_TIMEOUT_MS;
+    }
 
     static double parseRatio(String raw, double def) {
         if (raw == null || raw.isBlank()) return def;
@@ -128,20 +142,26 @@ public class WarmupManager {
         return max > 0 ? (double) (rt.totalMemory() - rt.freeMemory()) / max : 0.0;
     }
 
-    /** Stop the warmup once, with one clear warning; cancel flag makes every phase/thread drain. */
-    private static void abortWarmup(String reason) {
+    /**
+     * Stop Phase-1 decompilation early due to wall-time budget or heap ceiling WITHOUT setting
+     * global {@code cancelRequested}, so subsequent lightweight phases (notably {@code PHASE3_GRAPH}
+     * usage-graph build and {@link ClassCacheManager#initCache}) still execute and call-graph APIs
+     * remain available.
+     */
+    private static void stopPhase1(String reason) {
         if (abortReason.compareAndSet(null, reason)) {
-            logger.warn("[JAI] Warmup aborted: {}. Background warmup stopped to avoid OOM/GC thrash; "
-                + "searches fall back to on-demand decompile.", reason);
-            cancelRequested.set(true);
+            phase1BudgetStopped.set(true);
+            logger.warn("[JAI] Warmup Phase-1 stopped early (partial): {}. Continuing to PHASE3_GRAPH "
+                + "and metadata cache init; unmaterialized classes fall back to on-demand decompile.", reason);
         }
     }
 
-    /** Returns true (and aborts the warmup) if the wall-time cap or heap ceiling is breached. */
+    /** Returns true (and marks Phase-1 budget-stopped) if the wall-time cap or heap ceiling is breached. */
     private static boolean checkAbortConditions(long phaseStartMs) {
-        if (abortReason.get() != null) return true;
-        if (WARMUP_TIMEOUT_MS > 0 && System.currentTimeMillis() - phaseStartMs > WARMUP_TIMEOUT_MS) {
-            abortWarmup("per-package wall-time cap " + (WARMUP_TIMEOUT_MS / 1000)
+        if (phase1BudgetStopped.get() || abortReason.get() != null) return true;
+        long timeoutMs = warmupTimeoutMs;
+        if (timeoutMs > 0 && System.currentTimeMillis() - phaseStartMs >= timeoutMs) {
+            stopPhase1("per-package wall-time cap " + (timeoutMs / 1000)
                 + "s exceeded (DELAMAIN_WARMUP_TIMEOUT_SECONDS)");
             return true;
         }
@@ -152,7 +172,7 @@ public class WarmupManager {
             if (now - prev >= 1000 && lastGcCallMs.compareAndSet(prev, now)) System.gc();
             double r = heapUsageRatio();
             if (r > MAX_HEAP_RATIO) {
-                abortWarmup(String.format("heap usage %.0f%% > %.0f%% (DELAMAIN_WARMUP_MAX_HEAP_RATIO)",
+                stopPhase1(String.format("heap usage %.0f%% > %.0f%% (DELAMAIN_WARMUP_MAX_HEAP_RATIO)",
                     r * 100, MAX_HEAP_RATIO * 100));
                 return true;
             }
@@ -219,7 +239,7 @@ public class WarmupManager {
         int byHeap = (int) Math.max(1L, usableMB / Math.max(1L, perWorkerHeapMB));
         int byCores = Math.max(2, cores / 4);
         int workers = Math.max(1, Math.min(Math.min(byHeap, byCores), 32));
-        logger.info("[JAI] Auto-sized decompile workers={} (cores={}, maxHeap={}MB, classes={}, base={}MB, byHeap={}, byCores={})",
+        logger.info("[JAI] Auto-sized background worker budget={} (Phase-1 decompile serialized at 1 worker for JADX ClassNode safety; cores={}, maxHeap={}MB, classes={}, base={}MB, byHeap={}, byCores={})",
                 workers, cores, maxHeapMB, classCount, baseMB, byHeap, byCores);
         return workers;
     }
@@ -361,6 +381,7 @@ public class WarmupManager {
             startTime.set(System.currentTimeMillis());
             endTime.set(0);
             cancelRequested.set(false);
+            phase1BudgetStopped.set(false);
             abortReason.set(null);
             running.set(true);
             phase.set("PHASE1_DECOMPILE");
@@ -426,6 +447,10 @@ public class WarmupManager {
         // is otherwise indistinguishable from a stuck one, and an operator setting
         // DELAMAIN_WARMUP_DECOMPILE_WORKERS has no way to confirm it took effect.
         status.put("effective_decompile_workers", effectiveDecompileWorkers);
+        status.put("effective_harvest_workers", effectiveHarvestWorkers);
+        status.put("phase1_serialized", true);
+        status.put("phase1_time_capped", phase1BudgetStopped.get());
+        status.put("partial", "PARTIAL".equals(ph));
         status.put("decompile_workers_source", DECOMPILE_WORKERS_OVERRIDE > 0 ? "override" : "auto");
         status.put("trigram_build_running", trigramBuildRunning.get());
         status.put("trigram_count", CodeContentIndex.trigramCount());
@@ -444,7 +469,7 @@ public class WarmupManager {
         // The server serves the moment it is up; warmup opens capabilities progressively. This block
         // tells the AI what is usable NOW and roughly how long until the rest is ready.
         boolean coreWarming = isRunning && !"IDLE".equals(ph) && !"DONE".equals(ph)
-                && !"CANCELLED".equals(ph) && !"ERROR".equals(ph);
+                && !"PARTIAL".equals(ph) && !"CANCELLED".equals(ph) && !"ERROR".equals(ph);
         // Precise use-places harvest runs on a background thread AFTER core warmup reaches DONE
         // (it no longer gates the critical path). Surface it as "still warming" so the AI knows
         // precise xref-with-snippet isn't instant yet (it falls through to the live path meanwhile).
@@ -472,34 +497,62 @@ public class WarmupManager {
                 eta = (long) Math.max(0, hElapsed * (1.0 - hfrac) / hfrac);
             }
             etaBasis = "useplaces-harvest";
+        } else if ("DONE".equals(ph)) {
+            frac = 1.0;
+            eta = 0L;
+            etaBasis = "done";
+        } else if ("PARTIAL".equals(ph)) {
+            frac = tot > 0 ? Math.min(1.0, (double) proc / tot) : 0.0;
+            etaBasis = "partial";
+        } else if ("CANCELLED".equals(ph)) {
+            frac = tot > 0 ? Math.min(1.0, (double) proc / tot) : 0.0;
+            etaBasis = "cancelled";
+        } else if ("ERROR".equals(ph)) {
+            frac = 0.0;
+            etaBasis = "error";
         } else {
-            frac = "DONE".equals(ph) ? 1.0 : 0.0;
-            if ("DONE".equals(ph)) { eta = 0L; etaBasis = "done"; } else { etaBasis = "idle"; }
+            frac = 0.0;
+            etaBasis = "idle";
         }
         status.put("warming_up", warming);
         status.put("overall_progress_pct", (int) Math.round(frac * 100));
         status.put("eta_seconds", eta);
         status.put("eta_basis", etaBasis);
 
-        // Capability readiness — what the AI can use right now vs what is still warming.
+        // Capability readiness — what the AI can use right now vs what is still warming or terminal.
+        String terminalUnreadyState;
+        if (coreWarming) {
+            terminalUnreadyState = "warming";
+        } else if ("PARTIAL".equals(ph)) {
+            terminalUnreadyState = "partial";
+        } else if ("CANCELLED".equals(ph)) {
+            terminalUnreadyState = "cancelled";
+        } else if ("ERROR".equals(ph)) {
+            terminalUnreadyState = "error";
+        } else {
+            terminalUnreadyState = "idle";
+        }
+
         Map<String, String> caps = new java.util.LinkedHashMap<>();
         caps.put("metadata_search", "ready");   // names/structure: available as soon as the APK is loaded
         caps.put("class_source", "ready");       // served from CodeStore once warm; lazy live-decompile before that
         caps.put("smali", "ready");
         // live_decompile = the one-time JADX engine init is paid; smali / non-cached source are fast after.
-        caps.put("live_decompile", isEngineInitDone() ? "ready" : "warming");
+        caps.put("live_decompile", isEngineInitDone() ? "ready" : terminalUnreadyState);
         // code_search is "ready" once EITHER the heap-resident trigram index has entries OR the
         // mmap shard layer is built (A1 turned the heap trigram index off by default, so
         // trigramCount() alone would stay 0 forever and permanently misreport "warming" even
         // though the shard layer is already serving searches).
         String trigramSkip = trigramSkipReason.get();
         boolean codeSearchReady = CodeContentIndex.trigramCount() > 0 || ContentShardIndex.isBuilt();
+        boolean codeSearchWarming = coreWarming || shardBuildRunning.get() || trigramBuildRunning.get();
         caps.put("code_search", codeSearchReady ? "ready"
-            : (trigramSkip != null ? "skipped:low-heap" : "warming"));
-        caps.put("xref_class_level", UsageGraphIndex.isReady() ? "ready" : "warming");
+            : (trigramSkip != null ? "skipped:low-heap" : (codeSearchWarming ? "warming" : terminalUnreadyState)));
+        caps.put("xref_class_level", UsageGraphIndex.isReady() ? "ready" : terminalUnreadyState);
         String usePlacesSkip = usePlacesSkipReason.get();
         caps.put("precise_xref_snippets", UsePlacesIndex.isReady() ? "ready"
-            : (usePlacesSkip != null ? "skipped:low-heap" : "warming"));
+            : (usePlacesSkip != null ? "skipped:low-heap"
+                : ((harvesting || coreWarming) ? "warming" : terminalUnreadyState)));
         status.put("capabilities", caps);
         return status;
     }
@@ -551,14 +604,14 @@ public class WarmupManager {
             // sorted.size() is the filtered target list (~222k), also slightly under the full
             // 237k-with-inners count — that 15k delta was enough to shift byHeap from 8 → 9 on the
             // reference benchmark machine, which also OOMed. getClassesWithInners() is cached O(1).
-            effectiveDecompileWorkers = computeWarmupWorkers(wrapper.getClassesWithInners().size());
+            effectiveHarvestWorkers = computeWarmupWorkers(wrapper.getClassesWithInners().size());
+            // Phase-1 is serialized (1 worker) to prevent JADX ClassNode cross-class races.
+            effectiveDecompileWorkers = 1;
 
             // Eager JADX engine init: the FIRST live decompile pays a large one-time cost
-            // (~13s on XHS — global type inference + cross-ref graph build). Subsequent classes
-            // are ms-level. Pay it now, up-front, in this background thread so the AI's first real
-            // class-source / smali / live-decompile request never eats it. Critical for the
-            // FAST_RESTORE (hot) path, which serves source from CodeStore and would otherwise never
-            // pay the init until the first smali / non-cached op surprises a caller with ~13s.
+            // (~13-22s on large APKs — global type inference + cross-ref graph build). Subsequent
+            // classes are ms-level. Acquire under the dedicated ENGINE_INIT lock budget so the
+            // 15s per-class warmup watchdog does not interrupt global initialization.
             if (!cancelRequested.get() && !sorted.isEmpty()) {
                 phase.set("ENGINE_INIT");
                 long t0 = System.currentTimeMillis();
@@ -567,13 +620,21 @@ public class WarmupManager {
                         .filter(c -> !isInnerClass(c))
                         .findFirst()
                         .orElse(sorted.get(0));
-                    boolean locked = acquireWarmupLockWithYield(t0);
+                    boolean locked = acquireEngineInitLockWithYield();
                     if (locked) {
                         try {
                             initTarget.getCode();
-                            engineInitDone.set(true);
-                            logger.info("[JAI] JADX engine init paid up-front in {}ms (one-time first-decompile cost)",
-                                    System.currentTimeMillis() - t0);
+                            if (JadxSearchLock.isCurrentHoldCancelRequested() || Thread.interrupted()) {
+                                recycle(initTarget);
+                                logger.warn("[JAI] Eager JADX engine init was interrupted; recycled init target");
+                            } else {
+                                engineInitDone.set(true);
+                                logger.info("[JAI] JADX engine init paid up-front in {}ms (one-time first-decompile cost)",
+                                        System.currentTimeMillis() - t0);
+                            }
+                        } catch (Exception e) {
+                            recycle(initTarget);
+                            throw e;
                         } finally {
                             JadxSearchLock.release();
                         }
@@ -663,7 +724,9 @@ public class WarmupManager {
                 phase.set("PHASE1_DECOMPILE");
                 runPhase1(targets);
 
-                if (!cancelRequested.get()) {
+                boolean phase1Complete = !cancelRequested.get() && !phase1BudgetStopped.get();
+
+                if (phase1Complete) {
                     // One-shot GC hint at the Phase-1/Phase-2 boundary. Phase-1 may leave
                     // JADX's internal decompile IR (ClassNode state, intermediate AST) in heap.
                     // Phase-2 reads exclusively from the disk-backed CodeStore and needs none of
@@ -679,6 +742,9 @@ public class WarmupManager {
                     }
                 }
 
+                // PHASE3_GRAPH builds the lightweight class-level usage graph (~0.5s, metadata-based
+                // getUseIn()) so call_graph / callers-chain works even when Phase-1 hit its time cap.
+                // Only skip when explicitly cancelled (e.g. reload/manual cancel).
                 if (!cancelRequested.get() && !graphRestored) {
                     phase.set("PHASE3_GRAPH");
                     UsageGraphIndex.build(sorted);
@@ -692,9 +758,9 @@ public class WarmupManager {
                     }
                 }
 
-                // CodeStore is complete after Phase-1 (write-through) — mark it now, independent of
-                // the use-places harvest, so a restart can FAST_RESTORE immediately.
-                if (codeStore != null && !cancelRequested.get()) {
+                // CodeStore is complete ONLY when Phase-1 finished all targets (not time-capped/cancelled)
+                // so a restart never FAST_RESTOREs an incomplete CodeStore as complete.
+                if (codeStore != null && phase1Complete) {
                     codeStore.markComplete(sorted.size());
                 }
 
@@ -703,7 +769,7 @@ public class WarmupManager {
                 // restart to hit FAST_RESTORE. Gated the same way: catalog-presence check + the
                 // shardBuildRunning CAS inside startBackgroundShardBuild make this idempotent, so it is
                 // safe even if a future code path also calls it for the same hash.
-                if (hash != null && codeStore != null && codeStore.isComplete() && !cancelRequested.get()) {
+                if (hash != null && codeStore != null && codeStore.isComplete() && phase1Complete) {
                     try {
                         ContentShardIndex.loadCatalog(indexCacheDir(), hash);
                     } catch (Exception e) {
@@ -714,21 +780,16 @@ public class WarmupManager {
                     }
                 }
 
-                // Phase 4 — precise use-places harvest moved OFF the warmup critical path. Core
-                // capabilities (class-source / metadata / code-search / class-level xref) are all
-                // ready now; harvesting all 222k referrers up-front previously added ~336s (33% of
-                // cold warmup). Run it on a low-priority background thread instead: precise
-                // xref-with-snippet falls through to the (post-engine-init, now ms-level) live path
-                // until the harvest completes + persists, after which it is instant and survives a
-                // restart (E2 semantics preserved). Progress is visible via use_places_harvest_* +
-                // the precise_xref_snippets capability.
-                if (!cancelRequested.get()) {
+                // Phase 4 — precise use-places harvest moved OFF the warmup critical path. Only run
+                // automatically when Phase-1 completed so we don't trigger a full re-decompile right
+                // after Phase-1 was stopped by its time/heap budget.
+                if (phase1Complete) {
                     startBackgroundUsePlacesHarvest(sorted, newLineStr, hash);
                 }
             }
 
             // Name indices (class/method/field buckets) for metadata search — always; pure
-            // metadata, no decompilation, cheap even on the fast-restart path.
+            // metadata, no decompilation, cheap even on the fast-restart or partial path.
             if (!cancelRequested.get()) {
                 try {
                     ClassCacheManager.initCache(wrapper);
@@ -740,10 +801,8 @@ public class WarmupManager {
 
             // Disk-cache LRU retention: mark this inputHash as just-used, then enforce the
             // configured quota (JADX_CACHE_MAX_GB) across ALL analyzed APKs' artifacts. Only runs
-            // on a successful, non-cancelled completion — a cancelled/errored warmup's artifacts
-            // may be incomplete and shouldn't be treated as "freshly used". currentInputHash (this
-            // hash) is passed as the never-evict exclusion since it is the APK now loaded.
-            if (!cancelRequested.get() && currentInputHash != null) {
+            // on a non-cancelled completion — a cancelled/errored warmup shouldn't bump LRU.
+            if (!cancelRequested.get() && !phase1BudgetStopped.get() && currentInputHash != null) {
                 try {
                     IndexCacheManager.touchLastUsed(indexCacheDir(), currentInputHash);
                     IndexCacheManager.enforceQuota(indexCacheDir(), currentInputHash);
@@ -752,7 +811,13 @@ public class WarmupManager {
                 }
             }
 
-            phase.set(cancelRequested.get() ? "CANCELLED" : "DONE");
+            if (cancelRequested.get()) {
+                phase.set("CANCELLED");
+            } else if (phase1BudgetStopped.get()) {
+                phase.set("PARTIAL");
+            } else {
+                phase.set("DONE");
+            }
         } catch (Exception e) {
             phase.set("ERROR");
             logger.warn("[JAI] Full warmup failed: {}", e.getMessage());
@@ -909,7 +974,7 @@ public class WarmupManager {
             // Use text-search path (CodeStore) if available: reads decompiled source from disk
             // without invoking JADX's decompile engine, eliminating the ~20 GB heap spike that
             // JADX's dependency-loading cascade causes during re-decompilation.
-            int harvestWorkers = MemoryConfig.get().computePhase4Workers(effectiveDecompileWorkers);
+            int harvestWorkers = MemoryConfig.get().computePhase4Workers(effectiveHarvestWorkers);
             CodeStore cs = codeStore;
             int[][] data;
             if (cs != null && cs.isComplete()) {
@@ -1345,9 +1410,34 @@ public class WarmupManager {
         return false;
     }
 
+    /** Acquires the dedicated ENGINE_INIT lock, yielding to foreground requests before entry. */
+    private static boolean acquireEngineInitLockWithYield() {
+        while (!cancelRequested.get() && !Thread.currentThread().isInterrupted()) {
+            if (JadxSearchLock.hasForegroundWaiters()) {
+                try {
+                    Thread.sleep(20L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+                continue;
+            }
+            if (JadxSearchLock.tryAcquireForEngineInit(50L)) {
+                return true;
+            }
+            try {
+                Thread.sleep(20L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
+    }
+
     /** Acquires the low-priority warmup lock for a single class, yielding to foreground requests. */
     private static boolean acquireWarmupLockWithYield(long phaseStartMs) {
-        while (!cancelRequested.get() && !Thread.currentThread().isInterrupted()) {
+        while (!cancelRequested.get() && !phase1BudgetStopped.get() && !Thread.currentThread().isInterrupted()) {
             if (checkAbortConditions(phaseStartMs)) {
                 return false;
             }
@@ -1447,6 +1537,7 @@ public class WarmupManager {
             long lockStartMs = System.currentTimeMillis();
             try {
                 code = cls.getCode();
+                boolean holdCanceled = JadxSearchLock.isCurrentHoldCancelRequested() || Thread.interrupted();
                 // Evict decompiled IR from JADX's internal ClassNode cache under the same
                 // serialized lock window so no concurrent reader/decompiler observes half-unloaded
                 // method registers or null basicBlocks.
@@ -1457,9 +1548,19 @@ public class WarmupManager {
                 } catch (Exception ignored) {
                     // best-effort; unload above already freed the bulk of memory
                 }
-                ok = true;
+                if (holdCanceled) {
+                    // Interrupted mid-decompile: invalidate cache entry and do NOT persist partial source.
+                    ClassCacheManager.evictCodeCacheEntry(cls);
+                    failed.incrementAndGet();
+                    logger.warn("[JAI] Warmup hold cooperatively canceled on class {}; discarded result",
+                        cls.getRawName());
+                } else {
+                    ok = true;
+                }
             } catch (Exception e) {
                 failed.incrementAndGet();
+                // Fence interrupted/failed class so half-decompiled state is never left cached.
+                recycle(cls);
                 if (Thread.interrupted() && !cancelRequested.get()) {
                     logger.warn("[JAI] Warmup interrupted/timed out on class {}: {}",
                         cls.getRawName(), e.getMessage());
@@ -1501,7 +1602,7 @@ public class WarmupManager {
             }
         }
 
-        if (skippedInners > 0 && !cancelRequested.get()) {
+        if (skippedInners > 0 && !cancelRequested.get() && !phase1BudgetStopped.get()) {
             processed.addAndGet(skippedInners);
         }
 
