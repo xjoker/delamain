@@ -92,7 +92,7 @@ public class MethodRoutes {
                 return;
             }
 
-            if (!JadxSearchLock.tryAcquireRead()) {
+            if (!JadxSearchLock.tryAcquireRead(5)) {
                 ctx.status(503).json(Map.of("error", "Decompilation operation in progress",
                     "retry_after", JadxSearchLock.RETRY_AFTER_SECONDS, "busy", true));
                 return;
@@ -170,12 +170,14 @@ public class MethodRoutes {
             }
 
             if (foundCls != null && foundMethod != null) {
+                Map<String, String> methodPayload;
                 if (!tryAcquireDecompileLock(ctx)) return;
                 try {
-                    returnMethodResult(ctx, foundCls, foundMethod);
+                    methodPayload = buildMethodResult(foundCls, foundMethod);
                 } finally {
                     JadxSearchLock.release();
                 }
+                ctx.json(methodPayload);
                 return;
             }
 
@@ -234,7 +236,7 @@ public class MethodRoutes {
                 return;
             }
 
-            if (!JadxSearchLock.tryAcquireRead()) {
+            if (!JadxSearchLock.tryAcquireRead(5)) {
                 ctx.status(503).json(Map.of("error", "Decompilation operation in progress",
                     "retry_after", JadxSearchLock.RETRY_AFTER_SECONDS, "busy", true));
                 return;
@@ -504,7 +506,7 @@ public class MethodRoutes {
             int totalFound = 0;
             int skipped = 0;
 
-            if (!JadxSearchLock.tryAcquireRead()) {
+            if (!JadxSearchLock.tryAcquireRead(5)) {
                 ctx.status(503).json(Map.of("error", "Decompilation operation in progress",
                     "retry_after", JadxSearchLock.RETRY_AFTER_SECONDS, "busy", true));
                 return;
@@ -591,7 +593,7 @@ public class MethodRoutes {
                 return;
             }
 
-            if (!JadxSearchLock.tryAcquireRead()) {
+            if (!JadxSearchLock.tryAcquireRead(5)) {
                 ctx.status(503).json(Map.of("error", "Decompilation operation in progress",
                     "retry_after", JadxSearchLock.RETRY_AFTER_SECONDS, "busy", true));
                 return;
@@ -679,7 +681,7 @@ public class MethodRoutes {
                 return;
             }
 
-            if (!JadxSearchLock.tryAcquireRead()) {
+            if (!JadxSearchLock.tryAcquireRead(5)) {
                 ctx.status(503).json(Map.of("error", "Decompilation operation in progress",
                     "retry_after", JadxSearchLock.RETRY_AFTER_SECONDS, "busy", true));
                 return;
@@ -751,12 +753,14 @@ public class MethodRoutes {
             }
 
             // Decompile lock required for getCodeStr() and getCodeInfo()
+            Map<String, Object> sourceResult;
             if (!tryAcquireDecompileLock(ctx)) return;
             try {
-                ctx.json(buildMethodSourceResult(foundCls, foundMethod));
+                sourceResult = buildMethodSourceResult(foundCls, foundMethod);
             } finally {
                 JadxSearchLock.release();
             }
+            ctx.json(sourceResult);
 
         } catch (Exception e) {
             logger.error("Internal error retrieving method source: {}", e.getMessage(), e);
@@ -1066,7 +1070,7 @@ public class MethodRoutes {
             || (methodInfo.getRawFullId() != null && methodName.equalsIgnoreCase(methodInfo.getRawFullId()));
     }
 
-    private void returnMethodResult(Context ctx, JavaClass cls, JavaMethod method) {
+    private Map<String, String> buildMethodResult(JavaClass cls, JavaMethod method) {
         String codeStr;
         try {
             codeStr = method.getCodeStr();
@@ -1084,7 +1088,7 @@ public class MethodRoutes {
         result.put("raw_method_full_id", JadxApiAdapter.getMethodRawFullId(method));
         result.put("decl", String.valueOf(method.getCodeNodeRef()));
         result.put("code", codeStr);
-        ctx.json(result);
+        return result;
     }
 
     // -------------------------------------------------------------------------
@@ -1287,7 +1291,7 @@ public class MethodRoutes {
     }
 
     private boolean tryAcquireDecompileLock(Context ctx) {
-        if (JadxSearchLock.tryAcquire()) return true;
+        if (JadxSearchLock.tryAcquire(5)) return true;
         ctx.status(503).json(Map.of("error", "Decompilation operation in progress",
             "retry_after", JadxSearchLock.RETRY_AFTER_SECONDS, "busy", true));
         return false;

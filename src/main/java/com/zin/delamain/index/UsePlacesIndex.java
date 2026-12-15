@@ -1,5 +1,7 @@
 package com.zin.delamain.index;
 
+import com.zin.delamain.utils.JadxSearchLock;
+
 import jadx.api.ICodeInfo;
 import jadx.api.JavaClass;
 import jadx.api.JavaNode;
@@ -178,7 +180,10 @@ public final class UsePlacesIndex {
         final AtomicInteger pos = new AtomicInteger(0);
         long t0 = System.nanoTime();
 
-        int nWorkers = Math.max(1, Math.min(workers, Math.max(1, n)));
+        final boolean useCodeStore = codeStore != null;
+        // When falling back to JADX live decompile (!useCodeStore), serialize through
+        // JadxSearchLock.tryAcquireForWarmup to avoid concurrent ClassNode mutation races.
+        int nWorkers = useCodeStore ? Math.max(1, Math.min(workers, Math.max(1, n))) : 1;
         ExecutorService pool = Executors.newFixedThreadPool(nWorkers, r -> {
             Thread t = new Thread(r, "jadx-useplaces-harvest");
             t.setDaemon(true);
@@ -187,7 +192,6 @@ public final class UsePlacesIndex {
         });
         CountDownLatch latch = new CountDownLatch(nWorkers);
 
-        final boolean useCodeStore = codeStore != null;
         for (int w = 0; w < nWorkers; w++) {
             pool.submit(() -> {
                 try {
@@ -205,17 +209,39 @@ public final class UsePlacesIndex {
                                     harvestOneSourceText(src, sid, callees, c2id, nl,
                                         acc, locks, STRIPES, places, errors, code);
                                 } else {
-                                    harvestOneSource(src, sid, callees, c2id, nl,
-                                        acc, locks, STRIPES, places, errors);
+                                    boolean acquired = false;
+                                    while (!cancelled.getAsBoolean() && !Thread.currentThread().isInterrupted()) {
+                                        if (JadxSearchLock.hasForegroundWaiters()) {
+                                            try { Thread.sleep(20L); } catch (InterruptedException ie) {
+                                                Thread.currentThread().interrupt();
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        if (JadxSearchLock.tryAcquireForWarmup(50L)) {
+                                            acquired = true;
+                                            break;
+                                        }
+                                        try { Thread.sleep(20L); } catch (InterruptedException ie) {
+                                            Thread.currentThread().interrupt();
+                                            break;
+                                        }
+                                    }
+                                    if (!acquired) break;
+                                    try {
+                                        harvestOneSource(src, sid, callees, c2id, nl,
+                                            acc, locks, STRIPES, places, errors);
+                                        if (recycler != null) {
+                                            try { recycler.accept(src); } catch (Exception ignored) {}
+                                        }
+                                    } finally {
+                                        JadxSearchLock.release();
+                                    }
                                 }
                             }
                         } catch (Exception e) {
                             errors.incrementAndGet();
                         } finally {
-                            // Recycle only when using JADX path (text-search doesn't load JADX state).
-                            if (!useCodeStore && recycler != null) {
-                                try { recycler.accept(src); } catch (Exception ignored) {}
-                            }
                             harvestProcessed.incrementAndGet();
                         }
                     }

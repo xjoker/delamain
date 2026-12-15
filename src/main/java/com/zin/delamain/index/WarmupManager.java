@@ -8,6 +8,7 @@ import com.zin.delamain.index.shard.ContentShardIndex;
 import com.zin.delamain.index.shard.ShardCatalog;
 import com.zin.delamain.utils.AppVersion;
 import com.zin.delamain.utils.ClassCacheManager;
+import com.zin.delamain.utils.JadxSearchLock;
 
 import jadx.api.JavaClass;
 import jadx.core.dex.nodes.ClassNode;
@@ -566,10 +567,17 @@ public class WarmupManager {
                         .filter(c -> !isInnerClass(c))
                         .findFirst()
                         .orElse(sorted.get(0));
-                    initTarget.getCode();
-                    engineInitDone.set(true);
-                    logger.info("[JAI] JADX engine init paid up-front in {}ms (one-time first-decompile cost)",
-                            System.currentTimeMillis() - t0);
+                    boolean locked = acquireWarmupLockWithYield(t0);
+                    if (locked) {
+                        try {
+                            initTarget.getCode();
+                            engineInitDone.set(true);
+                            logger.info("[JAI] JADX engine init paid up-front in {}ms (one-time first-decompile cost)",
+                                    System.currentTimeMillis() - t0);
+                        } finally {
+                            JadxSearchLock.release();
+                        }
+                    }
                 } catch (Exception e) {
                     logger.warn("[JAI] Eager JADX engine init failed: {}", e.getMessage());
                 }
@@ -1337,12 +1345,45 @@ public class WarmupManager {
         return false;
     }
 
+    /** Acquires the low-priority warmup lock for a single class, yielding to foreground requests. */
+    private static boolean acquireWarmupLockWithYield(long phaseStartMs) {
+        while (!cancelRequested.get() && !Thread.currentThread().isInterrupted()) {
+            if (checkAbortConditions(phaseStartMs)) {
+                return false;
+            }
+            if (JadxSearchLock.hasForegroundWaiters()) {
+                try {
+                    Thread.sleep(20L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+                continue;
+            }
+            if (JadxSearchLock.tryAcquireForWarmup(50L)) {
+                return true;
+            }
+            try {
+                Thread.sleep(20L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
+    }
+
     /**
-     * Phase 1: parallel decompile without JadxSearchLock.
+     * Phase 1: serialized per-class decompile with bounded {@link JadxSearchLock} hold windows.
      *
-     * JADX handles per-class concurrency internally (each ClassNode has its own lock),
-     * so calling cls.getCode() from multiple threads is safe. Removing the global
-     * write lock allows searches to run freely while warmup is in progress.
+     * <p>JADX's internal passes ({@code InitCodeVariables}, {@code ConstInlineVisitor},
+     * {@code InlineMethods}, {@code ClassModifier}) traverse and mutate cross-class
+     * {@code ClassNode} dependencies, so concurrent {@code getCode()} + {@code unload()} calls
+     * across multiple threads race on shared {@code ClassNode} state (causing
+     * {@code Method arg registers not loaded} and {@code NullPointerException} storms).
+     * Serializing Phase-1 under per-class low-priority {@link JadxSearchLock#tryAcquireForWarmup}
+     * windows eliminates the {@code ClassNode} race while immediately yielding whenever foreground
+     * search/source requests arrive, and persists to {@link CodeStore} outside the lock.</p>
      */
     private static void runPhase1(List<JavaClass> targets) {
         long phaseStart = System.currentTimeMillis();
@@ -1352,106 +1393,112 @@ public class WarmupManager {
             logger.info("[JAI] Warmup phase-1: {} top-level targets ({} inner classes skipped; generated inline)",
                 topLevelTargets.size(), skippedInners);
         }
-        int workers = Math.min(effectiveDecompileWorkers, Math.max(1, topLevelTargets.size()));
-        AtomicInteger indexPos = new AtomicInteger(0);
+        // Serialize JADX ClassNode decompile+unload to eliminate cross-class state races.
+        int workers = 1;
+        effectiveDecompileWorkers = workers;
         AtomicInteger decompiled = new AtomicInteger(0);
 
-        // M2 probe — quantify how much wall-clock the reactive memory-pressure safety net itself
-        // costs (sleep + System.gc), to verify whether it (not baseline GC) dominates the high-worker
-        // slowdown. Aggregated across workers; reported once at phase end.
         AtomicInteger pressureHits = new AtomicInteger(0);
         AtomicLong pressureSleepMs = new AtomicLong(0);
         AtomicLong pressureGcMs = new AtomicLong(0);
+        AtomicLong foregroundYields = new AtomicLong(0);
+        final long yieldThresholdMs = 100L;
 
-        ExecutorService pool = Executors.newFixedThreadPool(workers, r -> {
-            Thread t = new Thread(r, "jadx-warmup-decompile");
-            t.setDaemon(true);
-            return t;
-        });
-        CountDownLatch latch = new CountDownLatch(workers);
+        for (int pos = 0; pos < topLevelTargets.size(); pos++) {
+            if (cancelRequested.get()) break;
+            if (Thread.interrupted()) {
+                if (cancelRequested.get()) break;
+            }
+            if (checkAbortConditions(phaseStart)) break;
 
-        for (int w = 0; w < workers; w++) {
-            pool.submit(() -> {
-                try {
-                    int pos;
-                    while ((pos = indexPos.getAndIncrement()) < topLevelTargets.size()) {
-                        if (cancelRequested.get() || Thread.currentThread().isInterrupted()) break;
-                        if (checkAbortConditions(phaseStart)) break;
-
-                        if (isHighMemoryPressure()) {
-                            pressureHits.incrementAndGet();
-                            // Throttle System.gc(): only the winner of the CAS fires the hint;
-                            // all others skip GC but still sleep. Prevents N-worker thundering herd
-                            // where every worker simultaneously triggers a full-GC pause.
-                            MemoryConfig mc = MemoryConfig.get();
-                            long nowMs = System.currentTimeMillis();
-                            long prevMs = lastGcCallMs.get();
-                            long gcMs = 0;
-                            if (nowMs - prevMs >= mc.getGcThrottleMs() && lastGcCallMs.compareAndSet(prevMs, nowMs)) {
-                                long gs = System.currentTimeMillis();
-                                System.gc();
-                                gcMs = System.currentTimeMillis() - gs;
-                                logger.debug("[JAI] Warmup: GC hint fired (throttled, 1 per {}ms)", mc.getGcThrottleMs());
-                            }
-                            pressureGcMs.addAndGet(gcMs);
-                            // Jittered sleep: base + 0–400ms per-thread offset prevents thundering-herd wakeup.
-                            long jitter = (Thread.currentThread().getId() % 5) * 100L;
-                            long ps = System.currentTimeMillis();
-                            try { Thread.sleep(mc.getPressureSleepBaseMs() + jitter); } catch (InterruptedException ie) { break; }
-                            pressureSleepMs.addAndGet(System.currentTimeMillis() - ps);
-                        }
-
-                        JavaClass cls = topLevelTargets.get(pos);
-                        try {
-                            String code = cls.getCode();
-                            // Write-through to the persistent code store so a restart (or an
-                            // evicted cache-miss) reads source from disk instead of re-decompiling.
-                            CodeStore cs = codeStore;
-                            if (cs != null && code != null) {
-                                cs.put(cls.getRawName(), code); // CodeStore keyed by raw name (deobf-stable)
-                            }
-                            // Evict the decompiled IR from JADX's internal ClassNode cache. Without
-                            // this, every ClassNode permanently holds its decompiled source in heap
-                            // (JadxDecompiler keeps a strong-ref class list), causing linear growth
-                            // (~100 KB/class × 200k classes = ~20 GB) that OOMs a 38 GB heap before
-                            // Phase-1 completes. Phase-2 reads from the disk-backed CodeStore, so
-                            // unloading here is safe — the code is already persisted.
-                            cls.unload();
-                            // Reset ProcessState to GENERATED_AND_UNLOADED recursively (top-level +
-                            // all nested inner classes) so later callers (Phase-4 harvest, live
-                            // smali/xref requests) can re-decompile cleanly from bytecode.
-                            // cls.unload() clears data recursively, so resetting only the top-level
-                            // ClassNode leaves inner classes with inconsistent state and causes
-                            // Method-arg-registers-not-loaded errors inside ClassGen.addInnerClass.
-                            try {
-                                //noinspection JadxInternalApiUsage
-                                markUnloadedRecursive(cls.getClassNode());
-                            } catch (Exception ignored) {
-                                // best-effort; unload above already freed the bulk of memory
-                            }
-                            processed.incrementAndGet();
-                            decompiled.incrementAndGet();
-                        } catch (Exception ignored) {
-                            failed.incrementAndGet();
-                        }
-
-                        int proc = processed.get();
-                        if (proc % 500 == 0 && proc > 0) {
-                            logger.info("[JAI] Warmup phase-1: {}/{} decompiled", proc, total.get());
-                        }
-                    }
-                } finally {
-                    latch.countDown();
+            if (isHighMemoryPressure()) {
+                pressureHits.incrementAndGet();
+                MemoryConfig mc = MemoryConfig.get();
+                long nowMs = System.currentTimeMillis();
+                long prevMs = lastGcCallMs.get();
+                long gcMs = 0;
+                if (nowMs - prevMs >= mc.getGcThrottleMs() && lastGcCallMs.compareAndSet(prevMs, nowMs)) {
+                    long gs = System.currentTimeMillis();
+                    System.gc();
+                    gcMs = System.currentTimeMillis() - gs;
+                    logger.debug("[JAI] Warmup: GC hint fired (throttled, 1 per {}ms)", mc.getGcThrottleMs());
                 }
-            });
-        }
+                pressureGcMs.addAndGet(gcMs);
+                long ps = System.currentTimeMillis();
+                try {
+                    Thread.sleep(mc.getPressureSleepBaseMs());
+                } catch (InterruptedException ie) {
+                    if (cancelRequested.get()) break;
+                }
+                pressureSleepMs.addAndGet(System.currentTimeMillis() - ps);
+            }
 
-        try {
-            latch.await(Long.MAX_VALUE, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } finally {
-            pool.shutdownNow();
+            if (JadxSearchLock.hasForegroundWaiters()) {
+                foregroundYields.incrementAndGet();
+            }
+            if (!acquireWarmupLockWithYield(phaseStart)) {
+                if (cancelRequested.get() || abortReason.get() != null) break;
+                continue;
+            }
+
+            JavaClass cls = topLevelTargets.get(pos);
+            String code = null;
+            boolean ok = false;
+            long lockStartMs = System.currentTimeMillis();
+            try {
+                code = cls.getCode();
+                // Evict decompiled IR from JADX's internal ClassNode cache under the same
+                // serialized lock window so no concurrent reader/decompiler observes half-unloaded
+                // method registers or null basicBlocks.
+                cls.unload();
+                try {
+                    //noinspection JadxInternalApiUsage
+                    markUnloadedRecursive(cls.getClassNode());
+                } catch (Exception ignored) {
+                    // best-effort; unload above already freed the bulk of memory
+                }
+                ok = true;
+            } catch (Exception e) {
+                failed.incrementAndGet();
+                if (Thread.interrupted() && !cancelRequested.get()) {
+                    logger.warn("[JAI] Warmup interrupted/timed out on class {}: {}",
+                        cls.getRawName(), e.getMessage());
+                }
+            } finally {
+                JadxSearchLock.release();
+            }
+            long lockHeldMs = System.currentTimeMillis() - lockStartMs;
+
+            // Write-through to disk-backed CodeStore OUTSIDE JadxSearchLock so disk I/O
+            // never blocks foreground search/source requests.
+            if (ok) {
+                try {
+                    CodeStore cs = codeStore;
+                    if (cs != null && code != null) {
+                        cs.put(cls.getRawName(), code);
+                    }
+                    processed.incrementAndGet();
+                    decompiled.incrementAndGet();
+                } catch (Exception ignored) {
+                    failed.incrementAndGet();
+                }
+            }
+
+            // Bounded lock-hold yield: after a slow class or whenever a foreground request is
+            // waiting, pause briefly so foreground requests acquire JadxSearchLock immediately.
+            if (JadxSearchLock.hasForegroundWaiters() || lockHeldMs >= yieldThresholdMs) {
+                foregroundYields.incrementAndGet();
+                try {
+                    Thread.sleep(15L);
+                } catch (InterruptedException ie) {
+                    if (cancelRequested.get()) break;
+                }
+            }
+
+            int proc = processed.get();
+            if (proc % 500 == 0 && proc > 0) {
+                logger.info("[JAI] Warmup phase-1: {}/{} decompiled", proc, total.get());
+            }
         }
 
         if (skippedInners > 0 && !cancelRequested.get()) {
@@ -1459,17 +1506,14 @@ public class WarmupManager {
         }
 
         long phaseMs = System.currentTimeMillis() - phaseStart;
-        logger.info("[JAI] Warmup phase-1 done: {} decompiled ({} inner skipped), {} failed, {} workers in {}ms",
-            decompiled.get(), skippedInners, failed.get(), workers, phaseMs);
+        logger.info("[JAI] Warmup phase-1 done: {} decompiled ({} inner skipped), {} failed, {} worker (serialized), {} fg-yields in {}ms",
+            decompiled.get(), skippedInners, failed.get(), workers, foregroundYields.get(), phaseMs);
 
-        // M2 probe report. Workers stall in parallel, so the per-worker stall share — not the raw
-        // sum — estimates how much of the phase wall-clock the safety net ate: a value near 100%
-        // means the loop spent nearly all its time sleeping/gc'ing rather than decompiling.
         long stallSumMs = pressureSleepMs.get() + pressureGcMs.get();
-        double perWorkerStallPct = (phaseMs > 0 && workers > 0)
-            ? 100.0 * stallSumMs / ((long) workers * phaseMs) : 0.0;
+        double perWorkerStallPct = (phaseMs > 0)
+            ? 100.0 * stallSumMs / (double) phaseMs : 0.0;
         logger.info("[JAI] Warmup phase-1 M2 probe: pressureHits={}, sleepMs={}, gcMs={}, "
-            + "perWorkerStall≈{}% of {}ms wall ({} workers)",
+            + "perWorkerStall≈{}% of {}ms wall ({} worker)",
             pressureHits.get(), pressureSleepMs.get(), pressureGcMs.get(),
             String.format("%.1f", perWorkerStallPct), phaseMs, workers);
     }
