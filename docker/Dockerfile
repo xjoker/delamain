@@ -143,7 +143,8 @@ VOLUME ["/data/output", "/data/indices"]
 ENV HOME=/home/jadx \
     TZ=UTC \
     PYTHONPATH=/app/pydeps \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    JAVA_OPTS="--enable-native-access=ALL-UNNAMED"
 
 # Only the gateway port is reachable — Java's 8650 is bound to 127.0.0.1
 # inside the container by entrypoint.sh and is never EXPOSEd.
